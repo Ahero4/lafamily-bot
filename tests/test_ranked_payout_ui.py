@@ -1,7 +1,13 @@
 """Публичная карточка и проверка прав в интерфейсе ведомостей."""
 
+import asyncio
+import hashlib
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -10,6 +16,7 @@ import discord
 from lafamily.database import Store
 from lafamily.errors import UserError
 from lafamily.modules.events.models import Draft, new_direct_report_request_id
+from lafamily.modules.events.payout_notices import PayoutNoticeButton
 from lafamily.modules.events.ranked_payouts import (
     PayoutDraftAction,
     open_ranked_payout,
@@ -50,14 +57,16 @@ class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
             get_channel_or_thread=Mock(return_value=SimpleNamespace(get_partial_message=lambda number: self.message)),
         )
         self.client = SimpleNamespace(config=SimpleNamespace(guild_id=GUILD_ID),
-                                      user=self.message.author, store=self.store)
+                                      user=self.message.author, store=self.store,
+                                      backups=SimpleNamespace(restoring=False), is_ready=lambda: True)
 
-    async def send_public(self, *, embeds, **kwargs):
+    async def send_public(self, *, embeds, channel=None, **kwargs):
         message = self.message if not self.sent else SimpleNamespace(
             id=MESSAGE_ID + len(self.sent), author=self.client.user, edit=AsyncMock(),
         )
         message.embeds = embeds
-        message.channel = self.channel
+        message.channel = channel or self.channel
+        message.content = kwargs["content"]
         self.sent.append(message)
         if self.lose_at == len(self.sent):
             raise OSError('Discord posted the message but the reply was lost')
@@ -197,22 +206,22 @@ class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.payout_sheet(str(GUILD_ID), sheet['id'])['state'], 'prepared')
         self.message.edit.assert_not_awaited()
 
-    async def test_publication_requires_paid_and_includes_all_pages_without_mentions(self):
+    async def test_approved_publication_includes_all_pages_without_mentions(self):
         sheet = self.prepared()
-        for state in ('prepared', 'approved'):
-            with self.subTest(state=state), self.assertRaises(UserError):
-                await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
-            self.channel.send.assert_not_awaited()
-            if state == 'prepared':
-                self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'], 'approved', sheet['revision'])
-        paid = self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'], 'paid')
-        paid['rows'] = [
+        with self.assertRaises(UserError):
+            await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
+        approved = self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'],
+                                                'approved', sheet['revision'])
+        with self.assertRaises(UserError):
+            await publish_ranked_payout(self.interaction(admin=False), self.store, sheet['id'])
+        self.channel.send.assert_not_awaited()
+        approved['rows'] = [
             dict(user_id=str(700000000000000000 + index), points=10, rank=6 if index < 43 else 5,
                  amount=2, excluded=False)
             for index in range(46)
         ]
         self.lose_at = 2
-        with patch.object(self.store, 'payout_sheet', return_value=paid):
+        with patch.object(self.store, 'payout_sheet', return_value=approved):
             with self.assertRaisesRegex(UserError, 'страницы 2'):
                 await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
             retry = self.interaction()
@@ -223,11 +232,233 @@ class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
         sent = [call.kwargs for call in self.channel.send.call_args_list]
         self.assertEqual(len(sent), 3)
         visible = '\n'.join(embed.description for part in sent for embed in part['embeds'])
-        for row in paid['rows']:
+        for row in approved['rows']:
             self.assertEqual(visible.count(f'<@{row["user_id"]}>'), 1)
+        self.assertIn('$2', visible)
+        self.assertNotIn('✅ Выплачено', visible)
         for part in sent:
             self.assertEqual(part['allowed_mentions'].to_dict(), {'parse': []})
             self.assertLessEqual(sum(len(embed) for embed in part['embeds']), 6000)
+
+        cancelled = self.store.create_ranked_payout(
+            str(GUILD_ID), str(ADMIN_ID), 'cancelled-draft', PERIOD, 100, str(CHANNEL_ID),
+        )
+        self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), cancelled['id'],
+                                     'cancelled', cancelled['revision'])
+        with self.assertRaises(UserError):
+            await publish_ranked_payout(self.interaction(), self.store, cancelled['id'])
+        self.assertEqual(self.channel.send.await_count, 3)
+
+    def approve(self):
+        sheet = self.prepared()
+        return self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'],
+                                            'approved', sheet['revision'])
+
+    def bind_notice(self, sheet, user_id):
+        guild, admin, channel = map(str, (GUILD_ID, ADMIN_ID, CHANNEL_ID))
+        self.store.set_payout_notice_channel(guild, admin, channel)
+        self.store.claim_payout_notice(guild, sheet['id'], user_id, channel, '0')
+        message_id = int(user_id) + 100
+        self.store.bind_payout_notice(guild, sheet['id'], user_id, channel, str(message_id))
+        token = 'a' * 24
+        embed = discord.Embed(description='Выдана премия. Нажмите «Подтвердить».')
+        embed.set_footer(text=f'LaFamily · выплата #{sheet["id"]} · {token}')
+        notice = SimpleNamespace(id=message_id, author=self.client.user,
+                                 embeds=[embed], edit=AsyncMock())
+        return PayoutNoticeButton(sheet['id'], user_id, token), notice
+
+    async def click_notice(self, notice_info, user_id):
+        button, notice = notice_info
+        recipient = self.interaction(admin=False, message=notice)
+        recipient.user.id = int(user_id)
+        await button.callback(recipient)
+        return recipient
+
+    def attach_public_channels(self, *channels):
+        def get_partial_messageable(channel_id, *, guild_id):
+            self.assertEqual(guild_id, GUILD_ID)
+            channel = next(item for item in channels if item.id == channel_id)
+
+            def get_partial_message(message_id):
+                message = next(item for item in self.sent if item.channel is channel and item.id == message_id)
+                return SimpleNamespace(fetch=AsyncMock(return_value=message))
+
+            return SimpleNamespace(get_partial_message=get_partial_message)
+
+        self.client.get_partial_messageable = get_partial_messageable
+
+    def display_public_edits(self, message):
+        async def edit(*, content, embeds, allowed_mentions, **kwargs):
+            self.assertEqual(allowed_mentions.to_dict(), {'parse': []})
+            message.content = content
+            message.embeds = embeds
+
+        message.edit.side_effect = edit
+        return edit
+
+    def assert_player_payment(self, message, player, amount, *, confirmed):
+        row, = (line for embed in message.embeds for line in embed.description.splitlines()
+                if line.startswith(f'<@{player}>'))
+        self.assertIn(f'${amount}', row)
+        if confirmed:
+            self.assertIn('✅ Выплачено', row)
+        else:
+            self.assertNotIn('✅', row)
+            self.assertIn('Ожидает подтверждения', row)
+
+    async def test_public_pages_follow_recipient_confirmation_and_preserve_confirmed_state(self):
+        from lafamily.modules.events.ranked_payouts import PayoutPublicationUpdates
+
+        sheet = self.approve()
+        first_notice = self.bind_notice(sheet, PLAYERS[0])
+        second_notice = self.bind_notice(sheet, PLAYERS[1])
+        await self.click_notice(first_notice, PLAYERS[0])
+        second_channel = SimpleNamespace(
+            id=CHANNEL_ID + 1, history=self.history, permissions_for=self.channel.permissions_for,
+        )
+        async def send_to_second_channel(**kwargs):
+            return await self.send_public(channel=second_channel, **kwargs)
+
+        second_channel.send = AsyncMock(side_effect=send_to_second_channel)
+        self.attach_public_channels(self.channel, second_channel)
+        for channel in (self.channel, second_channel):
+            interaction = self.interaction()
+            interaction.channel, interaction.channel_id = channel, channel.id
+            await publish_ranked_payout(interaction, self.store, sheet['id'])
+
+        identities = [(message.channel.id, message.id, message.embeds[0].footer.text) for message in self.sent]
+        for message in self.sent:
+            self.assert_player_payment(message, PLAYERS[0], 60, confirmed=True)
+            self.assert_player_payment(message, PLAYERS[1], 40, confirmed=False)
+            self.display_public_edits(message)
+
+        outsider = await self.click_notice(second_notice, PLAYERS[0])
+        outsider.response.send_message.assert_awaited_once()
+        updates = PayoutPublicationUpdates(self.client)
+        self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'], 'paid')
+        await updates.poll()
+        for message in self.sent:
+            self.assertIn('Выплачена', message.content)
+            self.assert_player_payment(message, PLAYERS[1], 40, confirmed=False)
+        await self.click_notice(second_notice, PLAYERS[1])
+        await updates.poll()
+
+        for message in self.sent:
+            self.assert_player_payment(message, PLAYERS[1], 40, confirmed=True)
+        self.assertEqual([(m.channel.id, m.id, m.embeds[0].footer.text) for m in self.sent], identities)
+        self.channel.send.assert_awaited_once()
+        second_channel.send.assert_awaited_once()
+
+    async def test_confirmation_during_public_edit_survives_failed_retry_and_restart(self):
+        from lafamily.modules.events.ranked_payouts import PayoutPublicationUpdates
+
+        sheet = self.approve()
+        first_notice, second_notice = [self.bind_notice(sheet, user_id) for user_id in PLAYERS]
+        self.attach_public_channels(self.channel)
+        await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
+        message = self.sent[0]
+        display = self.display_public_edits(message)
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        async def delayed_edit(**kwargs):
+            started.set()
+            await resume.wait()
+            await display(**kwargs)
+
+        message.edit.side_effect = delayed_edit
+        await self.click_notice(first_notice, PLAYERS[0])
+        updates = PayoutPublicationUpdates(self.client)
+        edit_task = asyncio.create_task(updates.poll())
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.wait_for(self.click_notice(second_notice, PLAYERS[1]), 1)
+        finally:
+            resume.set()
+            await asyncio.wait_for(edit_task, 1)
+
+        self.assert_player_payment(message, PLAYERS[0], 60, confirmed=True)
+        self.assert_player_payment(message, PLAYERS[1], 40, confirmed=False)
+        message.edit.side_effect = OSError('temporary Discord edit failure')
+        await updates.poll()
+        self.assert_player_payment(message, PLAYERS[1], 40, confirmed=False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'restart.sqlite'
+            with closing(sqlite3.connect(database)) as target:
+                self.store.db.backup(target)
+            with closing(Store(database)) as reopened:
+                self.client.store = reopened
+                self.display_public_edits(message)
+                with patch('lafamily.modules.events.ranked_payouts.time.time', return_value=4_000_000_000):
+                    await PayoutPublicationUpdates(self.client).poll()
+        self.assert_player_payment(message, PLAYERS[1], 40, confirmed=True)
+        self.channel.send.assert_awaited_once()
+
+    async def test_old_paid_post_is_updated_after_database_migration(self):
+        from lafamily.modules.events.ranked_payouts import PayoutPublicationUpdates
+
+        sheet = self.approve()
+        first_notice = self.bind_notice(sheet, PLAYERS[0])
+        self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'], 'paid')
+        await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
+        message = self.sent[0]
+        # В 0.6.35 пост имел тот же footer, но не содержал статусов в строках.
+        key = (str(GUILD_ID), sheet['id'], str(CHANNEL_ID), 1)
+        token = hashlib.sha256(f'payout-post:{key}:{sheet["request_id"]}:{sheet["approved_at"]}'.encode())
+        legacy_footer = f'Ведомость #{sheet["id"]} · {token.hexdigest()[:24]}'
+        message.embeds[0].set_footer(text=legacy_footer)
+        for embed in message.embeds:
+            embed.description = embed.description.replace(' | Ожидает подтверждения', '')
+        await self.click_notice(first_notice, PLAYERS[0])
+        self.assertNotIn('✅', message.embeds[0].description)
+
+        self.attach_public_channels(self.channel)
+        self.display_public_edits(message)
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'legacy.sqlite'
+            with closing(sqlite3.connect(database)) as target:
+                self.store.db.backup(target)
+                target.executescript("""
+                    ALTER TABLE payout_sheets DROP COLUMN post_revision;
+                    ALTER TABLE payout_posts DROP COLUMN rendered_revision;
+                    ALTER TABLE payout_posts DROP COLUMN render_retry_after;
+                """)
+            with closing(Store(database)) as reopened:
+                self.client.store = reopened
+                await PayoutPublicationUpdates(self.client).poll()
+        self.assert_player_payment(message, PLAYERS[0], 60, confirmed=True)
+        self.assert_player_payment(message, PLAYERS[1], 40, confirmed=False)
+        self.assertEqual(message.embeds[0].footer.text, legacy_footer)
+        self.channel.send.assert_awaited_once()
+
+    async def test_backup_restore_started_during_fetch_leaves_public_edit_pending(self):
+        from lafamily.modules.events.ranked_payouts import PayoutPublicationUpdates
+
+        sheet = self.approve()
+        await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
+        message = self.sent[0]
+        await self.click_notice(self.bind_notice(sheet, PLAYERS[0]), PLAYERS[0])
+
+        async def fetch():
+            self.client.backups.restoring = True
+            return message
+
+        partial = SimpleNamespace(fetch=AsyncMock(side_effect=fetch))
+        self.client.get_partial_messageable = Mock(
+            return_value=SimpleNamespace(get_partial_message=Mock(return_value=partial)),
+        )
+        updates = PayoutPublicationUpdates(self.client)
+        await updates.poll()
+        partial.fetch.assert_awaited_once()
+        message.edit.assert_not_awaited()
+
+        self.client.backups.restoring = False
+        self.attach_public_channels(self.channel)
+        self.display_public_edits(message)
+        await updates.poll()
+        self.assert_player_payment(message, PLAYERS[0], 60, confirmed=True)
+        message.edit.assert_awaited_once()
+        self.channel.send.assert_awaited_once()
 
     async def bank_modal(self, sheet):
         admin = self.interaction()

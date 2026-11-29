@@ -19,6 +19,7 @@ class RankedPayoutStore:
                 "rank6_min_mp": "INTEGER",
                 "rank6_min_points": "INTEGER",
                 "creation_bank": "INTEGER",
+                "post_revision": "INTEGER NOT NULL DEFAULT 0",
             }
             existing = {row["name"] for row in self.db.execute("PRAGMA table_info(payout_sheets)")}
             for name, definition in columns.items():
@@ -40,6 +41,7 @@ class RankedPayoutStore:
                 CREATE TABLE IF NOT EXISTS payout_posts (
                     guild_id TEXT NOT NULL, sheet_id INTEGER NOT NULL, channel_id TEXT NOT NULL,
                     part INTEGER NOT NULL, search_after TEXT NOT NULL, message_id TEXT,
+                    rendered_revision INTEGER NOT NULL DEFAULT -1, render_retry_after REAL DEFAULT 0,
                     PRIMARY KEY (guild_id, sheet_id, channel_id, part)
                 )
             """)
@@ -52,6 +54,12 @@ class RankedPayoutStore:
                     PRIMARY KEY (guild_id, sheet_id, user_id)
                 )
             """)
+
+            post_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(payout_posts)")}
+            if "rendered_revision" not in post_columns:
+                self.db.execute("ALTER TABLE payout_posts ADD COLUMN rendered_revision INTEGER NOT NULL DEFAULT -1")
+            if "render_retry_after" not in post_columns:
+                self.db.execute("ALTER TABLE payout_posts ADD COLUMN render_retry_after REAL DEFAULT 0")
 
             self._backfill_draft_mp_counts()
 
@@ -221,7 +229,7 @@ class RankedPayoutStore:
 
     def get_payout_post(self, guild_id, number, channel_id, part):
         return self.db.execute("""
-            SELECT search_after, message_id FROM payout_posts
+            SELECT search_after, message_id, rendered_revision FROM payout_posts
             WHERE guild_id=? AND sheet_id=? AND channel_id=? AND part=?
         """, (guild_id, number, channel_id, part)).fetchone()
 
@@ -229,7 +237,7 @@ class RankedPayoutStore:
         with self.transaction():
             sheet = self.payout_sheet(guild_id, number)
             allowed = (sheet['state'] == 'prepared' and sheet['draft_channel_id'] == channel_id
-                       if part == 0 else sheet['state'] == 'paid')
+                       if part == 0 else sheet['state'] in ('approved', 'paid'))
             if not sheet['ranked'] or not allowed:
                 raise UserError('Ведомость не готова к публикации.')
             self.ensure_channel_separation(guild_id, channel_id)
@@ -247,6 +255,30 @@ class RankedPayoutStore:
             self.db.execute("""
                 UPDATE payout_posts SET message_id=? WHERE guild_id=? AND sheet_id=? AND channel_id=? AND part=?
             """, (message_id, guild_id, number, channel_id, part))
+
+    def pending_payout_post_renders(self, guild_id, now, limit=20):
+        return [dict(row) for row in self.db.execute("""
+            SELECT p.guild_id, p.sheet_id, p.channel_id, p.part, p.message_id
+            FROM payout_posts p
+            JOIN payout_sheets s ON s.guild_id=p.guild_id AND s.id=p.sheet_id
+            WHERE p.guild_id=? AND p.part>0 AND p.message_id IS NOT NULL AND p.render_retry_after<=?
+                AND s.ranked=1 AND s.state IN ('approved', 'paid') AND p.rendered_revision<s.post_revision
+            ORDER BY p.render_retry_after, p.sheet_id, p.channel_id, p.part
+            LIMIT ?
+        """, (guild_id, now, limit))]
+
+    def mark_payout_post_rendered(self, guild_id, number, channel_id, part, message_id, revision):
+        self.db.execute("""
+            UPDATE payout_posts SET rendered_revision=MAX(rendered_revision, ?), render_retry_after=0
+            WHERE guild_id=? AND sheet_id=? AND channel_id=? AND part=? AND message_id=?
+        """, (revision, guild_id, number, channel_id, part, message_id))
+
+    def defer_payout_post_render(self, guild_id, number, channel_id, part, message_id, retry_after):
+        # NULL оставляет привязку к удалённой или чужой карточке и прекращает автообновление.
+        self.db.execute("""
+            UPDATE payout_posts SET render_retry_after=?
+            WHERE guild_id=? AND sheet_id=? AND channel_id=? AND part=? AND message_id=?
+        """, (retry_after, guild_id, number, channel_id, part, message_id))
 
     def move_pending_payout_notice(self, guild_id, number, user_id, previous_channel_id, channel_id, search_after):
         with self.transaction():
@@ -378,5 +410,8 @@ class RankedPayoutStore:
             self.db.execute("""
                 UPDATE payout_notices SET acknowledged_at=? WHERE guild_id=? AND sheet_id=? AND user_id=?
             """, (timestamp(), guild_id, number, user_id))
+            self.db.execute("""
+                UPDATE payout_sheets SET post_revision=post_revision+1 WHERE guild_id=? AND id=?
+            """, (guild_id, number))
             self.audit(guild_id, user_id, "payout.acknowledged", {"id": number, "message_id": message_id})
             return self.get_payout_notice(guild_id, number, user_id)

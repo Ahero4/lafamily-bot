@@ -27,7 +27,7 @@ from lafamily.modules.events.commands import install_commands
 from lafamily.modules.events.service import EventService
 from lafamily.modules.events.ui import DraftDecision
 from lafamily.modules.events.payout_notices import PayoutNoticeButton
-from lafamily.modules.events.ranked_payouts import PayoutDraftAction
+from lafamily.modules.events.ranked_payouts import PayoutDraftAction, PayoutPublicationUpdates
 from lafamily.responses import send_error
 from lafamily.diagnostics import log_error
 from lafamily.modules.nicknames import register_nickname_command
@@ -72,6 +72,7 @@ class FamilyBot(discord.Client):
         self.restore_request = None
         self.startup_notice = None
         self.events = EventService(store)
+        self.payout_publications = PayoutPublicationUpdates(self)
         self.planning_card_lock = asyncio.Lock()
         self.portal_sync = PortalSync(self)
         self.raffles = RafflePortal(config.guild_id)
@@ -161,6 +162,7 @@ class FamilyBot(discord.Client):
             except Exception as error:
                 log_error('Не удалось отправить результат восстановления БД', error)
         self.raffle_announcements.start()
+        self.payout_publications.start()
         self.join_verification.start()
         self.backups.start()
         self.announcements.start()
@@ -183,6 +185,7 @@ class FamilyBot(discord.Client):
             log_error(f"Необработанная ошибка события {event_method}", error)
 
     async def close(self):
+        await self.payout_publications.close()
         await self.join_verification.close()
         await self.raffle_announcements.close()
         await self.portal_sync.close()

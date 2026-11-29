@@ -180,7 +180,7 @@ def register_insights(tree, client, store, guild_id):
         await interaction.edit_original_response(content=f'Канал «Выплаты премии»: <#{channel.id}>.',
                                                  allowed_mentions=discord.AllowedMentions.none())
 
-    @sheets.command(name='опубликовать', description='Показать выплаченную ведомость в текущем канале',
+    @sheets.command(name='опубликовать', description='Показать утверждённую ведомость и подтверждения выплат в текущем канале',
                     extras={'access': 'admin'})
     @app_commands.rename(number='номер')
     async def publish(interaction: discord.Interaction, number: app_commands.Range[int, 1]):

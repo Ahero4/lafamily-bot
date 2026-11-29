@@ -155,6 +155,9 @@ class InsightsStore(RankedPayoutStore):
                 UPDATE payout_sheets SET state=?, revision=revision+ranked{stamp} WHERE guild_id=? AND id=?
             """, params)
             if target == 'paid' and sheet['ranked']:
+                self.db.execute("""
+                    UPDATE payout_sheets SET post_revision=post_revision+1 WHERE guild_id=? AND id=?
+                """, (guild_id, number))
                 self._queue_payout_rank_sync(sheet)
             self.audit(guild_id,actor_id,'payout.'+target,{'id':number})
             return self.payout_sheet(guild_id,number)

@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+import logging
+import time
 from weakref import WeakValueDictionary
 
 import discord
@@ -15,6 +17,9 @@ from lafamily.modules.events.payout_notices import send_ranked_notice
 from lafamily.modules.events.time import display_date, week_range
 from lafamily.permissions import require_access_async
 from lafamily.responses import send_error
+
+
+logger = logging.getLogger(__name__)
 
 
 PAGE_SIZE = 20
@@ -104,10 +109,18 @@ def _summary(sheet):
     return '\n'.join(lines)
 
 
-def _rank_table(rank, rows, page):
-    lines = ['**Игрок (№ ранга) | Баллы | Сумма премии в $**']
+def _rank_table(rank, rows, page, confirmed=None):
+    heading = 'Игрок (№ ранга) | Баллы | Сумма премии в $'
+    if confirmed is not None:
+        heading += ' | Статус'
+    lines = [f'**{heading}**']
     for row in _page_rows(rows, page):
-        lines.append(f'<@{row["user_id"]}> ({rank}) | {row["points"]:,} | **{_money(row["amount"])}**')
+        line = f'<@{row["user_id"]}> ({rank}) | {row["points"]:,} | **{_money(row["amount"])}**'
+        if confirmed is not None:
+            status = '—' if row['amount'] <= 0 else (
+                '✅ Выплачено' if row['user_id'] in confirmed else 'Ожидает подтверждения')
+            line += f' | {status}'
+        lines.append(line)
     if len(lines) == 1:
         lines.append('На этой странице игроков нет.' if rows else 'Нет получателей.')
     if rows:
@@ -141,10 +154,15 @@ def _public_card(sheet, page=1, *, controls=True):
                 view=view, allowed_mentions=discord.AllowedMentions.none())
 
 
-def _publication_parts(sheet):
-    groups = _rank_groups(sheet)
-    for page in range(1, max(_pages(rows) for rows in groups.values()) + 1):
-        yield [_rank_table(rank, groups[rank], page) for rank in RANKS if page <= _pages(groups[rank])]
+def _publication_page(sheet, groups, page, confirmed):
+    embeds = [_rank_table(rank, groups[rank], page, confirmed) for rank in RANKS if page <= _pages(groups[rank])]
+    return dict(content=_summary(sheet) if page == 1 else f'**Ведомость #{sheet["id"]} · продолжение**',
+                embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def _confirmed_recipients(store, guild_id, number):
+    notices = await database_call(store, 'payout_notices', guild_id, number)
+    return {notice['user_id'] for notice in notices if notice['acknowledged_at']}
 
 
 def _require_bound_draft(interaction, sheet):
@@ -206,22 +224,32 @@ async def _defer_admin_post(interaction, store):
     return channel
 
 
+def _post_token(key, sheet):
+    snapshot = sheet['approved_at'] if key[3] else sheet['created_at']
+    return hashlib.sha256(f'payout-post:{key}:{sheet["request_id"]}:{snapshot}'.encode()).hexdigest()[:24]
+
+
+def _set_post_marker(payload, number, token):
+    embed = payload['embeds'][0]
+    footer = embed.footer.text or f'Ведомость #{number}'
+    embed.set_footer(text=f'{footer} · {token}')
+
+
+def _owns_post(message, bot_id, channel_id, token):
+    return (message.author.id == bot_id and str(message.channel.id) == channel_id
+            and message.embeds and (message.embeds[0].footer.text or '').endswith(f' · {token}'))
+
+
 async def _publish_part(interaction, store, channel, sheet, part, payload):
     guild_id, channel_id = str(interaction.guild_id), str(channel.id)
     key = (guild_id, sheet['id'], channel_id, part)
-    snapshot = sheet['approved_at'] if part else sheet['created_at']
-    token = hashlib.sha256(f'payout-post:{key}:{sheet["request_id"]}:{snapshot}'.encode()).hexdigest()[:24]
-    footer = payload['embeds'][0].footer.text
-    marker = f'{footer} · {token}' if footer else f'Ведомость #{sheet["id"]} · {token}'
-    payload['embeds'][0].set_footer(text=marker)
+    token = _post_token(key, sheet)
+    _set_post_marker(payload, sheet['id'], token)
     post = await database_call(store, 'get_payout_post', *key)
     if post and post['message_id']:
         return str(post['message_id']), None
 
-    def owns(message):
-        return (message.author.id == interaction.client.user.id and message.channel.id == channel.id
-                and message.embeds and (message.embeds[0].footer.text or '').endswith(f' · {token}'))
-
+    bot_id = interaction.client.user.id
     message = None
     if post is None:
         latest = await anext(channel.history(limit=1), None)
@@ -231,13 +259,13 @@ async def _publish_part(interaction, store, channel, sheet, part, payload):
     else:
         boundary = discord.Object(id=int(post['search_after']))
         async for candidate in channel.history(limit=None, after=boundary):
-            if owns(candidate):
+            if _owns_post(candidate, bot_id, channel_id, token):
                 message = candidate
                 break
     if message is None:
         await database_call(store, 'ensure_channel_separation', guild_id, channel_id)
         message = await channel.send(**payload, nonce=f'p{token}')
-        if not owns(message):
+        if not _owns_post(message, bot_id, channel_id, token):
             raise UserError('Discord вернул другое сообщение при публикации ведомости.')
     message_id = str(message.id)
     await database_call(store, 'bind_payout_post', *key, message_id)
@@ -284,14 +312,16 @@ async def open_ranked_payout(interaction, store, bank, week, *, rank6_min_mp=Non
 
 async def publish_ranked_payout(interaction, store, number):
     channel = await _defer_admin_post(interaction, store)
-    sheet = await database_call(store, 'payout_sheet', str(interaction.guild_id), number)
-    if not sheet['ranked'] or sheet['state'] != 'paid':
-        raise UserError('Публикация доступна для выплаченной ведомости с рангами.')
+    guild_id = str(interaction.guild_id)
     first_message_id = None
-    async with _lock(str(interaction.guild_id), number):
-        for page, embeds in enumerate(_publication_parts(sheet), start=1):
-            payload = dict(content=_summary(sheet) if page == 1 else f'**Ведомость #{number} · продолжение**',
-                           embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
+    async with _lock(guild_id, number):
+        sheet = await database_call(store, 'payout_sheet', guild_id, number)
+        if not sheet['ranked'] or sheet['state'] not in ('approved', 'paid'):
+            raise UserError('Публикация доступна после утверждения ведомости с рангами.')
+        confirmed = await _confirmed_recipients(store, guild_id, number)
+        groups = _rank_groups(sheet)
+        for page in range(1, max(_pages(rows) for rows in groups.values()) + 1):
+            payload = _publication_page(sheet, groups, page, confirmed)
             try:
                 message_id, _ = await _publish_part(interaction, store, channel, sheet, page, payload)
             except _DISCORD_POST_ERRORS as error:
@@ -301,6 +331,88 @@ async def publish_ranked_payout(interaction, store, number):
                 first_message_id = message_id
     link = f'https://discord.com/channels/{interaction.guild_id}/{channel.id}/{first_message_id}'
     await interaction.edit_original_response(content=f'[Ведомость #{number}]({link}) опубликована.')
+
+
+class PayoutPublicationUpdates:
+    """Повторяет обновление уже опубликованных страниц по ревизии в SQLite."""
+
+    def __init__(self, client):
+        self.client = client
+        self.task = None
+
+    def start(self):
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self.run())
+
+    async def close(self):
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+
+    def _is_restoring(self):
+        return getattr(getattr(self.client, 'backups', None), 'restoring', False)
+
+    async def run(self):
+        while True:
+            try:
+                if self.client.is_ready() and not self._is_restoring():
+                    await self.poll()
+            except Exception as error:
+                logger.warning('Проверка ведомостей будет повторена (%s)', type(error).__name__)
+            await asyncio.sleep(3)
+
+    async def poll(self):
+        store, guild_id = self.client.store, str(self.client.config.guild_id)
+        posts = await database_call(store, 'pending_payout_post_renders', guild_id, time.time())
+        for post in posts:
+            await self._refresh(post)
+
+    async def _refresh(self, post):
+        store = self.client.store
+        guild_id, number = post['guild_id'], post['sheet_id']
+        channel_id, part, message_id = post['channel_id'], post['part'], post['message_id']
+        key = (guild_id, number, channel_id, part)
+        binding = (*key, message_id)
+        async with _lock(guild_id, number):
+            if self._is_restoring():
+                return
+            sheet = await database_call(store, 'payout_sheet', guild_id, number)
+            revision = sheet['post_revision']
+            # Подтверждение между чтением ревизии и отправкой оставит запись в очереди.
+            confirmed = await _confirmed_recipients(store, guild_id, number)
+            payload = _publication_page(sheet, _rank_groups(sheet), part, confirmed)
+            token = _post_token(key, sheet)
+            if not payload['embeds']:
+                logger.warning('Страница %s ведомости #%s отсутствует в расчёте', part, number)
+                await database_call(store, 'defer_payout_post_render', *binding, None)
+                return
+            _set_post_marker(payload, number, token)
+            channel = self.client.get_partial_messageable(int(channel_id), guild_id=int(guild_id))
+            try:
+                async with asyncio.timeout(15):
+                    message = await channel.get_partial_message(int(message_id)).fetch()
+                    if self._is_restoring():
+                        return
+                    if str(message.id) != message_id or not _owns_post(message, self.client.user.id, channel_id, token):
+                        logger.warning('Публикация ведомости #%s не совпала с сохранённой страницей %s', number, part)
+                        await database_call(store, 'defer_payout_post_render', *binding, None)
+                        return
+                    await message.edit(**payload)
+            except _DISCORD_POST_ERRORS as error:
+                if self._is_restoring():
+                    return
+                if isinstance(error, discord.NotFound):
+                    logger.warning('Опубликованное сообщение ведомости #%s, страница %s, удалено', number, part)
+                    retry_after = None
+                else:
+                    logger.warning('Обновление ведомости #%s, страницы %s, отложено (%s)',
+                                   number, part, type(error).__name__)
+                    retry_after = time.time() + 30
+                await database_call(store, 'defer_payout_post_render', *binding, retry_after)
+                return
+            if not self._is_restoring():
+                await database_call(store, 'mark_payout_post_rendered', *binding, revision)
 
 
 class PayoutDraftAction(
