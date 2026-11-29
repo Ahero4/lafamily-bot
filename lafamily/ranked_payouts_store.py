@@ -1,0 +1,252 @@
+"""Черновики премий по рангам и подтверждения ознакомления с выдачей."""
+
+import json
+
+from lafamily.errors import UserError
+from lafamily.modules.events.payout_calculation import RANKS, validate_payout_bank
+from lafamily.modules.events.time import timestamp
+
+
+class RankedPayoutStore:
+    def init_ranked_payouts(self):
+        with self.transaction():
+            columns = {
+                "ranked": "INTEGER NOT NULL DEFAULT 0",
+                "revision": "INTEGER NOT NULL DEFAULT 0",
+                "draft_channel_id": "TEXT",
+                "draft_message_id": "TEXT",
+            }
+            existing = {row["name"] for row in self.db.execute("PRAGMA table_info(payout_sheets)")}
+            for name, definition in columns.items():
+                if name not in existing:
+                    self.db.execute(f"ALTER TABLE payout_sheets ADD COLUMN {name} {definition}")
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS payout_notice_channels (
+                    guild_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL
+                )
+            """)
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS payout_notices (
+                    guild_id TEXT NOT NULL, sheet_id INTEGER NOT NULL, user_id TEXT NOT NULL,
+                    channel_id TEXT NOT NULL, search_after TEXT, message_id TEXT, acknowledged_at TEXT,
+                    PRIMARY KEY (guild_id, sheet_id, user_id)
+                )
+            """)
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS payout_posts (
+                    guild_id TEXT NOT NULL, sheet_id INTEGER NOT NULL, channel_id TEXT NOT NULL,
+                    part INTEGER NOT NULL, search_after TEXT NOT NULL, message_id TEXT,
+                    PRIMARY KEY (guild_id, sheet_id, channel_id, part)
+                )
+            """)
+
+    def _previous_payout_ranks(self, guild_id, before, user_ids):
+        missing = set(user_ids)
+        ranks = {}
+        if not missing:
+            return ranks
+        for sheet in self.db.execute("""
+            SELECT rows_json FROM payout_sheets
+            WHERE guild_id=? AND ranked=1 AND state IN ('approved','paid') AND end_at<=?
+            ORDER BY start_at DESC, id DESC
+        """, (guild_id, before)):
+            for row in json.loads(sheet["rows_json"]):
+                user_id = row["user_id"]
+                if user_id in missing and row["rank"] in RANKS and not row["excluded"]:
+                    ranks[user_id] = row["rank"]
+                    missing.remove(user_id)
+            if not missing:
+                break
+        return ranks
+
+    def create_ranked_payout(self, guild_id, actor_id, request_id, period, bank, channel_id):
+        validate_payout_bank(bank)
+        with self.transaction():
+            existing = self.db.execute("""
+                SELECT id, ranked, draft_channel_id FROM payout_sheets WHERE guild_id=? AND request_id=?
+            """, (guild_id, request_id)).fetchone()
+            if existing:
+                if not existing["ranked"] or existing["draft_channel_id"] != channel_id:
+                    raise UserError("Этот запрос уже использован для другой ведомости.")
+                return self.payout_sheet(guild_id, existing["id"])
+            self.ensure_channel_separation(guild_id, channel_id)
+            pending = self.db.execute("""
+                SELECT id FROM payout_sheets WHERE guild_id=? AND actor_id=? AND start_at=? AND end_at=?
+                    AND bank=? AND draft_channel_id=? AND ranked=1 AND state='prepared' AND draft_message_id IS NULL
+                ORDER BY id DESC LIMIT 1
+            """, (guild_id, actor_id, *period, bank, channel_id)).fetchone()
+            if pending:
+                return self.payout_sheet(guild_id, pending["id"])
+            participants = [row for row in self.statistics(guild_id, period, limit=-1) if row["points"] > 0]
+            if not participants:
+                raise UserError("За выбранную неделю нет положительных баллов.")
+            ranks = self._previous_payout_ranks(guild_id, period[0], (row["user_id"] for row in participants))
+            rows = [
+                dict(user_id=row["user_id"], points=row["points"], rank=ranks.get(row["user_id"]),
+                     excluded=False, amount=None)
+                for row in participants
+            ]
+            number = self.db.execute("""
+                INSERT INTO payout_sheets
+                    (guild_id, actor_id, request_id, start_at, end_at, bank, rows_json, created_at,
+                     ranked, draft_channel_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """, (guild_id, actor_id, request_id, *period, bank, json.dumps(rows), timestamp(), channel_id)).lastrowid
+            self.audit(guild_id, actor_id, "payout.prepared", {"id": number, "bank": bank, "ranked": True})
+            return self.payout_sheet(guild_id, number)
+
+    def bind_payout_draft(self, guild_id, number, channel_id, message_id):
+        with self.transaction():
+            sheet = self.payout_sheet(guild_id, number)
+            if (not sheet["ranked"] or sheet["draft_channel_id"] != channel_id
+                    or sheet["draft_message_id"] not in (None, message_id)):
+                raise UserError("Это сообщение не относится к черновику ведомости.")
+            self.db.execute(
+                "UPDATE payout_sheets SET draft_message_id=? WHERE guild_id=? AND id=?",
+                (message_id, guild_id, number),
+            )
+            return self.payout_sheet(guild_id, number)
+
+    def get_payout_post(self, guild_id, number, channel_id, part):
+        return self.db.execute("""
+            SELECT search_after, message_id FROM payout_posts
+            WHERE guild_id=? AND sheet_id=? AND channel_id=? AND part=?
+        """, (guild_id, number, channel_id, part)).fetchone()
+
+    def claim_payout_post(self, guild_id, number, channel_id, part, search_after):
+        with self.transaction():
+            sheet = self.payout_sheet(guild_id, number)
+            allowed = (sheet['state'] == 'prepared' and sheet['draft_channel_id'] == channel_id
+                       if part == 0 else sheet['state'] == 'paid')
+            if not sheet['ranked'] or not allowed:
+                raise UserError('Ведомость не готова к публикации.')
+            self.ensure_channel_separation(guild_id, channel_id)
+            self.db.execute("""
+                INSERT OR IGNORE INTO payout_posts (guild_id, sheet_id, channel_id, part, search_after)
+                VALUES (?, ?, ?, ?, ?)
+            """, (guild_id, number, channel_id, part, search_after))
+            return dict(self.get_payout_post(guild_id, number, channel_id, part))
+
+    def bind_payout_post(self, guild_id, number, channel_id, part, message_id):
+        with self.transaction():
+            row = self.get_payout_post(guild_id, number, channel_id, part)
+            if row is None or row['message_id'] not in (None, message_id):
+                raise UserError('Сообщение не относится к этой публикации ведомости.')
+            self.db.execute("""
+                UPDATE payout_posts SET message_id=? WHERE guild_id=? AND sheet_id=? AND channel_id=? AND part=?
+            """, (message_id, guild_id, number, channel_id, part))
+
+    def move_pending_payout_notice(self, guild_id, number, user_id, previous_channel_id, channel_id, search_after):
+        with self.transaction():
+            notice = self.get_payout_notice(guild_id, number, user_id)
+            if (not notice or notice['message_id'] or notice['channel_id'] != previous_channel_id
+                    or self.payout_notice_channel(guild_id) != channel_id):
+                raise UserError('Канал выплаты изменился. Повторите выбор игрока.')
+            self.ensure_channel_separation(guild_id, channel_id)
+            self.db.execute("""
+                UPDATE payout_notices SET channel_id=?, search_after=? WHERE guild_id=? AND sheet_id=? AND user_id=?
+            """, (channel_id, search_after, guild_id, number, user_id))
+            return self.get_payout_notice(guild_id, number, user_id)
+
+    def edit_ranked_payout(self, guild_id, actor_id, number, revision, user_id, action):
+        if action not in ("5", "6", "exclude", "restore"):
+            raise UserError("Недопустимое действие в ведомости.")
+        with self.transaction():
+            sheet = self.payout_sheet(guild_id, number)
+            if not sheet["ranked"] or sheet["state"] != "prepared":
+                raise UserError("Изменить можно только черновик ведомости.")
+            self._check_payout_revision(sheet, revision)
+            row = next((member for member in sheet["rows"] if member["user_id"] == user_id), None)
+            if row is None:
+                raise UserError("Этого игрока нет в ведомости.")
+            before = dict(row)
+            if action in ("5", "6"):
+                row["rank"] = int(action)
+            else:
+                row["excluded"] = action == "exclude"
+            if row == before:
+                return sheet
+            self.db.execute(
+                "UPDATE payout_sheets SET rows_json=?, revision=revision+1 WHERE guild_id=? AND id=?",
+                (json.dumps(sheet["rows"]), guild_id, number),
+            )
+            self.audit(guild_id, actor_id, "payout.draft_edited",
+                       {"id": number, "user_id": user_id, "action": action})
+            return self.payout_sheet(guild_id, number)
+
+    @staticmethod
+    def _check_payout_revision(sheet, revision):
+        if revision != sheet["revision"]:
+            raise UserError("Ведомость изменилась. Обновите карточку и повторите действие.")
+
+    def payout_notice_channel(self, guild_id):
+        row = self.db.execute(
+            "SELECT channel_id FROM payout_notice_channels WHERE guild_id=?", (guild_id,),
+        ).fetchone()
+        return row["channel_id"] if row else None
+
+    def set_payout_notice_channel(self, guild_id, actor_id, channel_id):
+        with self.transaction():
+            self.ensure_channel_separation(guild_id, channel_id)
+            self.db.execute("""
+                INSERT INTO payout_notice_channels (guild_id, channel_id) VALUES (?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id
+            """, (guild_id, channel_id))
+            self.audit(guild_id, actor_id, "payout.notice_channel_changed", {"channel_id": channel_id})
+        return channel_id
+
+    def payout_notices(self, guild_id, number):
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM payout_notices WHERE guild_id=? AND sheet_id=?", (guild_id, number),
+        )]
+
+    def get_payout_notice(self, guild_id, number, user_id):
+        row = self.db.execute("""
+            SELECT * FROM payout_notices WHERE guild_id=? AND sheet_id=? AND user_id=?
+        """, (guild_id, number, user_id)).fetchone()
+        return dict(row) if row else None
+
+    def claim_payout_notice(self, guild_id, number, user_id, channel_id, search_after):
+        with self.transaction():
+            sheet = self.payout_sheet(guild_id, number)
+            if not sheet["ranked"] or sheet["state"] not in ("approved", "paid"):
+                raise UserError("Уведомление можно отправить из утверждённой ведомости по рангам.")
+            if not any(row["user_id"] == user_id and not row["excluded"] and row["amount"] > 0
+                       for row in sheet["rows"]):
+                raise UserError("У этого игрока нет суммы к выдаче в ведомости.")
+            existing = self.get_payout_notice(guild_id, number, user_id)
+            if existing:
+                return existing
+            if channel_id is None or channel_id != self.payout_notice_channel(guild_id):
+                raise UserError("Настройте актуальный канал «Выплаты премии» и повторите отправку.")
+            self.ensure_channel_separation(guild_id, channel_id)
+            self.db.execute("""
+                INSERT INTO payout_notices (guild_id, sheet_id, user_id, channel_id, search_after)
+                VALUES (?, ?, ?, ?, ?)
+            """, (guild_id, number, user_id, channel_id, search_after))
+            return self.get_payout_notice(guild_id, number, user_id)
+
+    def bind_payout_notice(self, guild_id, number, user_id, channel_id, message_id):
+        with self.transaction():
+            notice = self.get_payout_notice(guild_id, number, user_id)
+            if (notice is None or notice["channel_id"] != channel_id
+                    or notice["message_id"] not in (None, message_id)):
+                raise UserError("Сообщение не соответствует уведомлению о премии.")
+            self.db.execute("""
+                UPDATE payout_notices SET message_id=? WHERE guild_id=? AND sheet_id=? AND user_id=?
+            """, (message_id, guild_id, number, user_id))
+            return self.get_payout_notice(guild_id, number, user_id)
+
+    def acknowledge_payout_notice(self, guild_id, number, user_id, channel_id, message_id):
+        with self.transaction():
+            notice = self.get_payout_notice(guild_id, number, user_id)
+            if (notice is None or notice["channel_id"] != channel_id or message_id is None
+                    or notice["message_id"] != message_id):
+                raise UserError("Подтвердить ознакомление может только получатель этого уведомления.")
+            if notice["acknowledged_at"] is not None:
+                return notice
+            self.db.execute("""
+                UPDATE payout_notices SET acknowledged_at=? WHERE guild_id=? AND sheet_id=? AND user_id=?
+            """, (timestamp(), guild_id, number, user_id))
+            self.audit(guild_id, user_id, "payout.acknowledged", {"id": number, "message_id": message_id})
+            return self.get_payout_notice(guild_id, number, user_id)

@@ -25,6 +25,8 @@ from lafamily.errors import UserError
 from lafamily.database import Store
 from lafamily.modules.events.commands import install_commands
 from lafamily.modules.events.service import EventService
+from lafamily.modules.events.payout_notices import PayoutNoticeButton
+from lafamily.modules.events.ranked_payouts import PayoutDraftAction
 from lafamily.responses import send_error
 from lafamily.diagnostics import log_error
 from lafamily.modules.nicknames import register_nickname_command
@@ -102,7 +104,8 @@ class FamilyBot(discord.Client):
 
     async def setup_hook(self):
         self.add_view(MenuLauncher(self.menu))
-        self.add_dynamic_items(GardenReminderButton, RaffleButton, JoinConfirmButton)
+        self.add_dynamic_items(GardenReminderButton, RaffleButton, JoinConfirmButton,
+                               PayoutDraftAction, PayoutNoticeButton)
         # Постоянные кнопки продолжают работать после перезапуска.
         self.add_view(EntryView(self.onboarding))
         self.add_view(ReviewView(self.onboarding))

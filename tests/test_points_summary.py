@@ -1,4 +1,4 @@
-"""Администраторская сводка: оба периода, отмена, страницы и ограничения доступа."""
+"""Администраторская сводка и недельный рейтинг участников."""
 
 import unittest
 from dataclasses import replace
@@ -10,7 +10,7 @@ import discord
 
 from lafamily.database import Store
 from lafamily.errors import UserError
-from lafamily.modules.events.commands import EventCommands
+from lafamily.modules.events.commands import EventCommands, StatisticsCommands
 from lafamily.modules.events.models import Draft
 from lafamily.modules.events.service import EventService
 from lafamily.modules.events.time import week_range
@@ -123,3 +123,125 @@ class SummaryCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Дальше", embed.footer.text)
         await self.execute(interaction, page=3)
         self.assertIn("меньший номер", interaction.edit_original_response.call_args.kwargs["embed"].description)
+
+
+class RankingCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.store, self.draft = setup_store()
+        self.addCleanup(self.store.close)
+        self.service = EventService(self.store)
+        self.addCleanup(self.service.close)
+        self.group = StatisticsCommands(self.service)
+        self.members = [str(10_000_000_000_000_000_000 + index) for index in range(41)]
+
+    def interaction(self, user_id=int(ACTOR), guild_id=int(GUILD)):
+        return SimpleNamespace(
+            guild_id=guild_id, user=SimpleNamespace(id=user_id),
+            response=SimpleNamespace(defer=AsyncMock()), edit_original_response=AsyncMock(),
+        )
+
+    async def execute(self, *, week=0, page=1):
+        interaction = self.interaction()
+        with patch("lafamily.modules.events.commands.week_range", return_value=PERIOD) as period:
+            await self.group.ranking.callback(self.group, interaction, week=week, page=page)
+        period.assert_called_once_with(week)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        return interaction.edit_original_response.call_args.kwargs
+
+    def add_members(self, count):
+        self.store.create_report(replace(self.draft, occurred_at=PERIOD[0], members=self.members[:count]))
+
+    async def test_rankings_show_forty_then_move_forward_and_back_in_the_chosen_week(self):
+        self.add_members(41)
+        self.store.create_report(replace(self.draft, request_id="outside-period", occurred_at=PERIOD[1]))
+        first = await self.execute(week=-1)
+        embed, view = first["embed"], first["view"]
+        self.assertEqual(first["allowed_mentions"].to_dict(), {"parse": []})
+        self.assertEqual(embed.title, "Рейтинг • страница 1")
+        self.assertEqual(embed.description.count("<@"), 40)
+        self.assertIn(f"40. <@{self.members[39]}>", embed.description)
+        self.assertNotIn(self.members[40], embed.description)
+        self.assertTrue(view.previous.disabled)
+        self.assertFalse(view.next_page.disabled)
+
+        forward = self.interaction()
+        self.assertTrue(await view.interaction_check(forward))
+        await view.next_page.callback(forward)
+        forward.response.defer.assert_awaited_once_with()
+        second = forward.edit_original_response.call_args.kwargs
+        self.assertIs(second["view"], view)
+        self.assertEqual(second["embed"].title, "Рейтинг • страница 2")
+        self.assertIn(f"41. <@{self.members[40]}>", second["embed"].description)
+        self.assertEqual(second["embed"].description.count("<@"), 1)
+        self.assertFalse(view.previous.disabled)
+        self.assertTrue(view.next_page.disabled)
+
+        backward = self.interaction()
+        await view.previous.callback(backward)
+        self.assertEqual(backward.edit_original_response.call_args.kwargs["embed"].description, embed.description)
+        self.assertTrue(view.previous.disabled)
+        self.assertFalse(view.next_page.disabled)
+
+        await view.on_timeout()
+        backward.edit_original_response.assert_awaited_with(view=view)
+        self.assertTrue(all(button.disabled for button in view.children))
+
+    async def test_exactly_forty_and_empty_period_disable_navigation(self):
+        empty = await self.execute()
+        self.assertIn("Начислений за этот период нет.", empty["embed"].description)
+        self.assertTrue(all(button.disabled for button in empty["view"].children))
+        self.add_members(40)
+        full = await self.execute()
+        self.assertEqual(full["embed"].description.count("<@"), 40)
+        self.assertTrue(all(button.disabled for button in full["view"].children))
+
+    async def test_direct_page_and_fallback_when_page_does_not_exist(self):
+        self.add_members(41)
+        second = await self.execute(page=2)
+        self.assertIn(f"41. <@{self.members[40]}>", second["embed"].description)
+        self.assertFalse(second["view"].previous.disabled)
+        fallback = await self.execute(page=10_000)
+        self.assertEqual(fallback["embed"].title, "Рейтинг • страница 1")
+        self.assertIn("На странице 10000 нет участников", fallback["embed"].footer.text)
+        self.assertFalse(fallback["view"].next_page.disabled)
+
+    async def test_full_embed_with_long_discord_ids_and_sqlite_integers_fits(self):
+        largest_count = 2**63 - 1
+        smallest_points = -(2**63)
+        rows = [{"user_id": member, "points": smallest_points, "events": largest_count} for member in self.members]
+        with patch.object(self.store, "statistics", return_value=rows):
+            result = await self.execute(page=10_000)
+        embed = result["embed"]
+        self.assertEqual(embed.description.count("<@"), 40)
+        self.assertIn(f"400000. <@{self.members[39]}>", embed.description)
+        self.assertLessEqual(len(embed.description), 4096)
+        self.assertLessEqual(len(embed), 6000)
+
+    async def test_foreign_user_and_guild_cannot_turn_pages(self):
+        self.add_members(41)
+        view = (await self.execute())["view"]
+        for interaction in (self.interaction(user_id=int(OTHER)), self.interaction(guild_id=int(OTHER))):
+            with self.assertRaises(UserError):
+                await view.interaction_check(interaction)
+            interaction.edit_original_response.assert_not_awaited()
+
+    async def test_failed_edit_can_be_retried_from_same_page(self):
+        self.add_members(41)
+        view = (await self.execute())["view"]
+        failed = self.interaction()
+        failed.edit_original_response.side_effect = OSError("test")
+        with self.assertRaises(OSError):
+            await view.next_page.callback(failed)
+        self.assertTrue(view.previous.disabled)
+        self.assertFalse(view.next_page.disabled)
+
+        # Если Discord успел показать страницу 2, пользователь видит только кнопку «Назад».
+        stale_back = self.interaction()
+        await view.previous.callback(stale_back)
+        self.assertEqual(stale_back.edit_original_response.call_args.kwargs["embed"].title,
+                         "Рейтинг • страница 1")
+        self.assertFalse(view.next_page.disabled)
+
+        retry = self.interaction()
+        await view.next_page.callback(retry)
+        self.assertEqual(retry.edit_original_response.call_args.kwargs["embed"].title, "Рейтинг • страница 2")

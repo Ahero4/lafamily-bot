@@ -61,6 +61,8 @@ class ChannelStore:
             ('reports', 'channel_id'), ('release_deliveries', 'channel_id'),
             ('planned_events', 'channel_id'), ('recurring_notices', 'channel_id'),
             ('reaction_role_settings', 'channel_id'),
+            ('payout_notice_channels', 'channel_id'), ('payout_notices', 'channel_id'),
+            ('payout_sheets', 'draft_channel_id'), ('payout_posts', 'channel_id'),
         )
         for table, column in uses:
             if self.db.execute(f'SELECT 1 FROM {table} WHERE guild_id=? AND {column}=? LIMIT 1',

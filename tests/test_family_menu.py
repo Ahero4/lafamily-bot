@@ -328,19 +328,37 @@ class FamilyMenuTests(unittest.IsolatedAsyncioTestCase):
         await self.click(profile, 'Премии и ведомости')
         payouts = self.section()
 
-        for label in ('Рассчитать премии', 'Создать ведомость'):
-            await self.click(payouts, label)
-            modal = self.request.response.send_modal.await_args.args[0]
-            modal.children[0].component._value = '10000'
-            modal.children[1].component._values = ['0']
-            await modal.on_submit(self.request)
-            result = self.request.edit_original_response.await_args.kwargs
-            if label == 'Рассчитать премии':
-                self.assertIn('расчёт премий', result['embed'].title)
-            else:
-                self.assertIn('Ведомость #1', result['content'])
+        self.request.client = SimpleNamespace(config=self.bot.config, user=SimpleNamespace(id=8), store=self.bot.store)
+        self.request.user.bot = False
+        public = SimpleNamespace(id=56, edit=AsyncMock(), author=self.request.client.user)
+
+        async def send(**payload):
+            public.embeds = payload['embeds']
+            public.channel = channel
+            return public
+
+        async def history(limit):
+            for entry in ():
+                yield entry
+
+        channel = SimpleNamespace(id=12, send=AsyncMock(side_effect=send), history=history,
+                                  permissions_for=Mock(return_value=discord.Permissions.all()),
+                                  get_partial_message=Mock(return_value=public))
+        self.request.channel = channel
+        self.request.guild.me = object()
+        self.request.guild.get_channel_or_thread = Mock(return_value=channel)
+        await self.click(payouts, 'Открыть черновик премий')
+        modal = self.request.response.send_modal.await_args.args[0]
+        modal.children[0].component._value = '10000'
+        modal.children[1].component._values = ['0']
+        await modal.on_submit(self.request)
+        channel.send.assert_awaited_once()
+        self.assertIn('Ведомость #1', channel.send.await_args.kwargs['content'])
+        self.assertEqual(len(public.edit.await_args.kwargs['embeds']), 2)
         sheet = self.bot.store.payout_sheet('2', 1)
-        self.assertEqual((sheet['state'], sheet['bank']), ('prepared', 10000))
+        self.assertEqual((sheet['state'], sheet['bank'], sheet['draft_message_id']), ('prepared', 10000, '56'))
+        self.bot.store.edit_ranked_payout('2', str(self.request.user.id), 1, sheet['revision'],
+                                         str(self.request.user.id), '6')
 
         await self.click(payouts, 'Статус ведомости')
         modal = self.request.response.send_modal.await_args.args[0]

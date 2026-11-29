@@ -55,22 +55,21 @@ async def open_barn_form(menu, interaction):
         (('Сумма сбора', amount), ('Участник (по умолчанию вы)', recipient)), submit))
 
 
-async def open_bank_form(menu, interaction, *, sheet):
+async def open_bank_form(menu, interaction):
     menu.check(interaction, admin=True)
     bank = discord.ui.TextInput(max_length=10, placeholder='Например 1000000')
     week = discord.ui.Select(options=[
         discord.SelectOption(label='Прошлая неделя', value='-1', default=True),
         discord.SelectOption(label='Текущая неделя', value='0'),
     ])
-    command = 'баллы ведомости создать' if sheet else 'баллы премии'
-    title = 'Создать ведомость' if sheet else 'Рассчитать премии'
+    command = 'баллы ведомости создать'
 
     async def submit(current):
         amount = positive_number(bank.value, 'Банк премии', 1_000_000_000)
         period = int(selected_value(week, {'-1', '0'}))
         await menu.invoke(current, command, bank=amount, week=period)
 
-    await interaction.response.send_modal(MenuModal(menu, interaction, title,
+    await interaction.response.send_modal(MenuModal(menu, interaction, 'Черновик премий',
         (('Банк премии', bank), ('Неделя', week)), submit, admin=True))
 
 

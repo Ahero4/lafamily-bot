@@ -12,6 +12,10 @@ from lafamily.command_groups import command_group
 from lafamily.confirmations import ConfirmAction
 from lafamily.errors import UserError
 from lafamily.permissions import require_access_async
+from lafamily.modules.events.payout_notices import payout_notice_destination
+from lafamily.modules.events.ranked_payouts import (
+    open_ranked_payout, publish_ranked_payout, ranked_admin_view, refresh_payout_draft,
+)
 from lafamily.modules.events.time import MOSCOW, display_date, timestamp, week_range
 from lafamily.modules.prices.categories import CATEGORIES
 from lafamily.modules.prices.parser import LIMITS, PRODUCTS
@@ -56,9 +60,17 @@ def sheet_text(sheet):
 def sheet_file(sheet):
     output = StringIO(newline='')
     writer = csv.writer(output,delimiter=';')
-    writer.writerow(['Ведомость','Статус','Период с','Период до','Участник','Баллы','Сумма'])
-    writer.writerows((sheet['id'],STATES[sheet['state']],sheet['start_at'],sheet['end_at'],
-                     r['user_id'],r['points'],r['amount']) for r in sheet['rows'])
+    header = ['Ведомость', 'Статус', 'Период с', 'Период до', 'Участник', 'Баллы', 'Сумма']
+    ranked = sheet.get('ranked')
+    if ranked:
+        header += ['Ранг', 'Исключён']
+    writer.writerow(header)
+    for row in sheet['rows']:
+        cells = [sheet['id'], STATES[sheet['state']], sheet['start_at'], sheet['end_at'],
+                 row['user_id'], row['points'], row['amount']]
+        if ranked:
+            cells.extend([row['rank'], 'да' if row['excluded'] else 'нет'])
+        writer.writerow(cells)
     return discord.File(BytesIO(output.getvalue().encode('utf-8-sig')),filename=f'premii-{sheet["id"]}.csv')
 
 
@@ -138,14 +150,30 @@ def register_insights(tree, client, store, guild_id):
         await interaction.edit_original_response(embed=profile_card(member.id, data, selected),
                                                  allowed_mentions=discord.AllowedMentions.none())
 
-    @sheets.command(name='создать',description='Сохранить снимок недельной премии',extras={'access':'admin'})
+    @sheets.command(name='создать',description='Открыть черновик ведомости премий',extras={'access':'admin'})
     @app_commands.rename(bank='банк',week='неделя')
     @app_commands.choices(week=[app_commands.Choice(name='Прошлая',value=-1),app_commands.Choice(name='Текущая',value=0)])
     async def prepare(interaction:discord.Interaction,bank:app_commands.Range[int,1,1000000000],week:int=-1):
+        await open_ranked_payout(interaction, store, bank, week)
+
+    @sheets.command(name='канал', description='Указать ID канала уведомлений о выплате', extras={'access': 'admin'})
+    @app_commands.rename(channel_id='id')
+    async def set_notice_channel(interaction: discord.Interaction, channel_id: str):
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await require_access_async(interaction,store,'admin')
-        sheet = await database_call(store,'create_payout_sheet',str(interaction.guild_id),str(interaction.user.id),str(interaction.id),week_range(week),bank)
-        await interaction.edit_original_response(content=sheet_text(sheet),attachments=[sheet_file(sheet)],allowed_mentions=discord.AllowedMentions.none())
+        await require_access_async(interaction, store, 'admin')
+        if not (channel_id.isascii() and channel_id.isdigit() and 17 <= len(channel_id) <= 20):
+            raise UserError('Укажите числовой ID текстового канала выплат.')
+        channel = await payout_notice_destination(interaction, channel_id)
+        await database_call(store, 'set_payout_notice_channel', str(interaction.guild_id),
+                            str(interaction.user.id), str(channel.id))
+        await interaction.edit_original_response(content=f'Канал «Выплаты премии»: <#{channel.id}>.',
+                                                 allowed_mentions=discord.AllowedMentions.none())
+
+    @sheets.command(name='опубликовать', description='Показать выплаченную ведомость в текущем канале',
+                    extras={'access': 'admin'})
+    @app_commands.rename(number='номер')
+    async def publish(interaction: discord.Interaction, number: app_commands.Range[int, 1]):
+        await publish_ranked_payout(interaction, store, number)
 
     @sheets.command(name='список',description='Сохранённые ведомости премий',extras={'access':'admin'})
     @app_commands.rename(page='страница')
@@ -162,7 +190,12 @@ def register_insights(tree, client, store, guild_id):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await require_access_async(interaction,store,'admin')
         sheet = await database_call(store,'payout_sheet',str(interaction.guild_id),number)
-        await interaction.edit_original_response(content=sheet_text(sheet),attachments=[sheet_file(sheet)],allowed_mentions=discord.AllowedMentions.none())
+        if sheet['ranked']:
+            payload = await ranked_admin_view(interaction, store, sheet)
+            await interaction.edit_original_response(attachments=[sheet_file(sheet)], **payload)
+        else:
+            await interaction.edit_original_response(content=sheet_text(sheet), attachments=[sheet_file(sheet)],
+                                                     allowed_mentions=discord.AllowedMentions.none())
 
     @sheets.command(name='статус',description='Утвердить ведомость или отметить выплату',extras={'access':'admin'})
     @app_commands.rename(number='номер',state='статус')
@@ -172,7 +205,16 @@ def register_insights(tree, client, store, guild_id):
         await require_access_async(interaction,store,'admin')
         sheet = await database_call(store,'payout_sheet',str(interaction.guild_id),number)
         async def apply(current):
-            updated = await database_call(store,'transition_payout',str(current.guild_id),str(current.user.id),number,state)
+            options = {'revision': sheet['revision']} if sheet['ranked'] else {}
+            updated = await database_call(store, 'transition_payout', str(current.guild_id), str(current.user.id),
+                                          number, state, **options)
+            if updated['ranked']:
+                result = f'Ведомость #{number} — {STATES[updated["state"]]}.'
+                try:
+                    await refresh_payout_draft(current, store, updated)
+                except UserError as error:
+                    result += f' {error}'
+                return result
             return sheet_text(updated)
         await interaction.edit_original_response(content=f'Ведомость #{number}: ${sheet["bank"]:,}. Отметить «{STATES[state]}»?',
                                                   view=ConfirmAction(store,interaction,'admin',apply))

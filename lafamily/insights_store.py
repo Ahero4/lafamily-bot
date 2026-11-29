@@ -6,10 +6,12 @@ from datetime import datetime, timedelta
 
 from lafamily.errors import UserError
 from lafamily.modules.events.models import DIRECT_REPORT_REQUEST_PREFIX
+from lafamily.modules.events.payout_calculation import ranked_payout_preview
 from lafamily.modules.events.time import timestamp
+from lafamily.ranked_payouts_store import RankedPayoutStore
 
 
-class InsightsStore:
+class InsightsStore(RankedPayoutStore):
     def init_insights(self):
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS payout_sheets (
@@ -34,6 +36,7 @@ class InsightsStore:
             CREATE TABLE IF NOT EXISTS report_recovery (
                 guild_id TEXT NOT NULL,report_id INTEGER NOT NULL,PRIMARY KEY(guild_id,report_id));
         ''')
+        self.init_ranked_payouts()
 
     def points_history(self, guild_id, user_id, offset=0, limit=15):
         return [dict(row) for row in self.db.execute('''SELECT r.id,r.type_name,r.occurred_at,
@@ -122,7 +125,7 @@ class InsightsStore:
         return [dict(row) for row in self.db.execute('''SELECT id,start_at,end_at,bank,state FROM payout_sheets
             WHERE guild_id=? ORDER BY id DESC LIMIT 15 OFFSET ?''',(guild_id,offset))]
 
-    def transition_payout(self, guild_id, actor_id, number, target):
+    def transition_payout(self, guild_id, actor_id, number, target, revision=None):
         previous = {'approved':'prepared','paid':'approved'}.get(target)
         if previous is None:
             raise UserError('Недопустимый статус ведомости.')
@@ -132,15 +135,33 @@ class InsightsStore:
                 return sheet
             if sheet['state'] != previous:
                 raise UserError('Сначала подготовьте и утвердите ведомость; выплаченную менять нельзя.')
+            if sheet['ranked'] and (target == 'approved' or revision is not None):
+                self._check_payout_revision(sheet, revision)
             if target == 'approved':
-                other = self.db.execute("SELECT id FROM payout_sheets WHERE guild_id=? AND start_at=? AND end_at=? "
-                    "AND id<>? AND state IN ('approved','paid')",(guild_id,sheet['start_at'],sheet['end_at'],number)).fetchone()
+                other = self.db.execute("""
+                    SELECT id FROM payout_sheets WHERE guild_id=? AND start_at=? AND end_at=?
+                    AND id<>? AND state IN ('approved','paid')
+                """, (guild_id, sheet['start_at'], sheet['end_at'], number)).fetchone()
                 if other:
                     raise UserError(f"За этот период уже утверждена ведомость #{other['id']}.")
+                if sheet['ranked']:
+                    self._freeze_ranked_payout(guild_id, sheet)
             column = 'approved_at' if target == 'approved' else 'paid_at'
-            self.db.execute(f'UPDATE payout_sheets SET state=?,{column}=? WHERE id=?',(target,timestamp(),number))
+            self.db.execute(f"""
+                UPDATE payout_sheets SET state=?, {column}=?, revision=revision+ranked WHERE guild_id=? AND id=?
+            """, (target, timestamp(), guild_id, number))
             self.audit(guild_id,actor_id,'payout.'+target,{'id':number})
             return self.payout_sheet(guild_id,number)
+
+    def _freeze_ranked_payout(self, guild_id, sheet):
+        rows = [row for row in sheet['rows'] if not row['excluded']]
+        if not rows:
+            raise UserError("Укажите хотя бы одного получателя премии.")
+        if any(row['rank'] is None for row in rows):
+            raise UserError("Назначьте ранг или исключите каждого игрока перед утверждением.")
+        frozen = ranked_payout_preview(sheet['bank'], sheet['rows'])
+        self.db.execute('UPDATE payout_sheets SET rows_json=? WHERE guild_id=? AND id=?',
+                        (json.dumps(frozen), guild_id, sheet['id']))
 
     def save_price_history(self, guild_id, source_id, revision, report):
         rows = []

@@ -251,14 +251,16 @@ class FamilyMenu:
             view.command('Прошлая неделя', 'баллы рейтинг', week=-1)
             back = self.show_profile
         elif name == 'payouts':
-            view.button('Рассчитать премии', partial(open_bank_form, self, sheet=False))
-            view.button('Создать ведомость', partial(open_bank_form, self, sheet=True))
+            view.button('Открыть черновик премий', partial(open_bank_form, self))
             view.command('Список ведомостей', 'баллы ведомости список')
             view.button('Посмотреть ведомость',
                         partial(open_number_form, self, 'Посмотреть ведомость', 'баллы ведомости посмотреть'), row=1)
             view.button('Статус ведомости',
                         partial(open_number_form, self, 'Статус ведомости', 'баллы ведомости статус',
                                 select_status=True), row=1)
+            view.button('Опубликовать ведомость',
+                        partial(open_number_form, self, 'Опубликовать ведомость', 'баллы ведомости опубликовать'),
+                        row=1)
             back = self.show_profile
         elif name == 'prices':
             view.command('Подписки', 'скупщик подписки')

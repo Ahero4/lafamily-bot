@@ -1,0 +1,180 @@
+"""Публичная карточка и проверка прав в интерфейсе ведомостей."""
+
+import unittest
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import discord
+
+from lafamily.database import Store
+from lafamily.errors import UserError
+from lafamily.modules.events.models import Draft
+from lafamily.modules.events.ranked_payouts import (
+    PayoutDraftAction,
+    open_ranked_payout,
+    publish_ranked_payout,
+    ranked_admin_view,
+)
+from lafamily.modules.events.time import week_range
+
+
+GUILD_ID = 111111111111111111
+ADMIN_ID = 222222222222222222
+CHANNEL_ID = 333333333333333333
+MESSAGE_ID = 444444444444444444
+PLAYERS = ('555555555555555555', '666666666666666666')
+PERIOD = week_range(now=datetime(2026, 11, 26, 12, tzinfo=UTC))
+
+
+class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.store = Store(':memory:')
+        self.addCleanup(self.store.close)
+        guild_id, admin_id, channel_id = map(str, (GUILD_ID, ADMIN_ID, CHANNEL_ID))
+        kind = self.store.set_type(guild_id, admin_id, 'МП', 10)
+        self.store.create_report(Draft(
+            guild_id=guild_id, organizer_id=admin_id, channel_id=channel_id,
+            type_id=kind['id'], type_name=kind['name'], points=10,
+            occurred_at=PERIOD[0], members=list(PLAYERS),
+        ))
+        self.message = SimpleNamespace(id=MESSAGE_ID, author=SimpleNamespace(id=9), edit=AsyncMock())
+        self.sent = []
+        self.lose_at = None
+        self.channel = SimpleNamespace(id=CHANNEL_ID, send=AsyncMock(side_effect=self.send_public),
+                                       history=self.history, permissions_for=Mock(return_value=discord.Permissions.all()))
+        self.guild = SimpleNamespace(
+            me=object(),
+            get_member=Mock(return_value=None),
+            get_channel_or_thread=Mock(return_value=SimpleNamespace(get_partial_message=lambda number: self.message)),
+        )
+        self.client = SimpleNamespace(config=SimpleNamespace(guild_id=GUILD_ID),
+                                      user=self.message.author, store=self.store)
+
+    async def send_public(self, *, embeds, **kwargs):
+        message = self.message if not self.sent else SimpleNamespace(
+            id=MESSAGE_ID + len(self.sent), author=self.client.user, edit=AsyncMock(),
+        )
+        message.embeds = embeds
+        message.channel = self.channel
+        self.sent.append(message)
+        if self.lose_at == len(self.sent):
+            raise OSError('Discord posted the message but the reply was lost')
+        return message
+
+    async def history(self, limit, after=None):
+        for message in self.sent[-1:] if limit == 1 else self.sent:
+            if after is None or message.id > after.id:
+                yield message
+
+    def interaction(self, *, admin=True, message=None, values=()):
+        response = SimpleNamespace(defer=AsyncMock(), type=None, is_done=lambda: False, send_message=AsyncMock())
+        return SimpleNamespace(
+            user=SimpleNamespace(id=ADMIN_ID, bot=False), client=self.client,
+            id=999999999999999999, guild_id=GUILD_ID, guild=self.guild,
+            permissions=discord.Permissions(administrator=admin),
+            channel_id=CHANNEL_ID, channel=self.channel, message=message,
+            response=response, edit_original_response=AsyncMock(), data={'values': list(values)},
+        )
+
+    async def test_create_posts_draft_in_channel_before_adding_admin_controls(self):
+        admin = self.interaction()
+        with patch('lafamily.modules.events.ranked_payouts.week_range', return_value=PERIOD):
+            await open_ranked_payout(admin, self.store, 100, -1)
+        admin.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        public = self.channel.send.call_args.kwargs
+        self.assertEqual([embed.title for embed in public['embeds']], ['6-й ранг', '5-й ранг'])
+        self.assertNotIn('view', public)
+        self.assertEqual(public['allowed_mentions'].to_dict(), {'parse': []})
+        published = self.message.edit.call_args.kwargs
+        self.assertTrue(published['view'].is_persistent())
+        self.assertEqual(self.store.payout_sheet(str(GUILD_ID), 1)['draft_message_id'], str(MESSAGE_ID))
+
+    async def test_reopening_after_lost_reply_restores_original_draft(self):
+        self.lose_at = 1
+        with patch('lafamily.modules.events.ranked_payouts.week_range', return_value=PERIOD):
+            with self.assertRaisesRegex(UserError, 'не подтвердил'):
+                await open_ranked_payout(self.interaction(), self.store, 100, -1)
+            retry = self.interaction()
+            retry.id += 1
+            await open_ranked_payout(retry, self.store, 100, -1)
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(len(self.store.payout_sheets(str(GUILD_ID))), 1)
+        self.assertEqual(self.store.payout_sheet(str(GUILD_ID), 1)['draft_message_id'], str(MESSAGE_ID))
+        self.assertTrue(self.message.edit.await_args.kwargs['view'].is_persistent())
+
+    def prepared(self):
+        sheet = self.store.create_ranked_payout(
+            str(GUILD_ID), str(ADMIN_ID), 'test-draft', PERIOD, 100, str(CHANNEL_ID),
+        )
+        for player, rank in zip(PLAYERS, ('6', '5')):
+            sheet = self.store.edit_ranked_payout(
+                str(GUILD_ID), str(ADMIN_ID), sheet['id'], sheet['revision'], player, rank,
+            )
+        return self.store.bind_payout_draft(str(GUILD_ID), sheet['id'], str(CHANNEL_ID), str(MESSAGE_ID))
+
+    async def test_approval_requires_admin_current_revision_and_exact_public_message(self):
+        sheet = self.prepared()
+        action = PayoutDraftAction(sheet, 1, 'approve')
+        for admin, message in ((False, self.message), (True, SimpleNamespace(id=MESSAGE_ID + 1))):
+            interaction = self.interaction(admin=admin, message=message)
+            await action.callback(interaction)
+            interaction.response.send_message.assert_awaited_once()
+            self.assertEqual(self.store.payout_sheet(str(GUILD_ID), sheet['id'])['state'], 'prepared')
+        interaction = self.interaction(message=self.message)
+        recovered = await PayoutDraftAction.from_custom_id(
+            interaction, action.item, action.template.fullmatch(action.custom_id),
+        )
+        await recovered.callback(interaction)
+        approved = self.store.payout_sheet(str(GUILD_ID), sheet['id'])
+        self.assertEqual(approved['state'], 'approved')
+        self.assertEqual([row['amount'] for row in approved['rows']], [60, 40])
+        self.assertIsNone(self.message.edit.call_args.kwargs['view'])
+
+    async def test_publication_requires_paid_and_includes_all_pages_without_mentions(self):
+        sheet = self.prepared()
+        for state in ('prepared', 'approved'):
+            with self.subTest(state=state), self.assertRaises(UserError):
+                await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
+            self.channel.send.assert_not_awaited()
+            if state == 'prepared':
+                self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'], 'approved', sheet['revision'])
+        paid = self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'], 'paid')
+        paid['rows'] = [
+            dict(user_id=str(700000000000000000 + index), points=10, rank=6 if index < 43 else 5,
+                 amount=2, excluded=False)
+            for index in range(46)
+        ]
+        self.lose_at = 2
+        with patch.object(self.store, 'payout_sheet', return_value=paid):
+            with self.assertRaisesRegex(UserError, 'страницы 2'):
+                await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
+            retry = self.interaction()
+            retry.id += 1
+            await publish_ranked_payout(retry, self.store, sheet['id'])
+            await publish_ranked_payout(self.interaction(), self.store, sheet['id'])
+
+        sent = [call.kwargs for call in self.channel.send.call_args_list]
+        self.assertEqual(len(sent), 3)
+        visible = '\n'.join(embed.description for part in sent for embed in part['embeds'])
+        for row in paid['rows']:
+            self.assertEqual(visible.count(f'<@{row["user_id"]}>'), 1)
+        for part in sent:
+            self.assertEqual(part['allowed_mentions'].to_dict(), {'parse': []})
+            self.assertLessEqual(sum(len(embed) for embed in part['embeds']), 6000)
+
+    async def test_admin_picker_displays_receipt_status_for_selected_player(self):
+        sheet = self.prepared()
+        sheet = self.store.transition_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'], 'approved', sheet['revision'])
+        notice = {'user_id': PLAYERS[0], 'acknowledged_at': '2026-11-29T12:00:00Z', 'message_id': str(MESSAGE_ID)}
+        admin = self.interaction(values=(PLAYERS[0],))
+        with patch.object(self.store, 'payout_notices', return_value=[notice]):
+            payload = await ranked_admin_view(admin, self.store, sheet)
+            view = payload['view']
+            self.assertTrue(await view.interaction_check(admin))
+            await view.children[0].callback(admin)
+        private = admin.edit_original_response.call_args.kwargs
+        self.assertIn(f'→ <@{PLAYERS[0]}>', private['embeds'][0].description)
+        self.assertIn('Ознакомлен', private['embeds'][0].description)
+        self.assertIn('Показать уведомление', [item.label for item in private['view'].children
+                                                if isinstance(item, discord.ui.Button)])

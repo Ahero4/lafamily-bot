@@ -17,7 +17,8 @@ from lafamily.async_database import database_call
 from lafamily.info import send_info, send_farm_info, send_admin_info, send_command_list
 from lafamily.command_groups import command_group
 from lafamily.modules.events.models import Draft, new_direct_report_request_id
-from lafamily.modules.events.payouts import send_payout
+from lafamily.modules.events.ranked_payouts import open_ranked_payout
+from lafamily.modules.events.ranking import RANKING_PAGE_SIZE, RankingView
 from lafamily.modules.events.service import EventService
 from lafamily.modules.events.time import MOSCOW, display_date, parse_event_date, week_range
 from lafamily.modules.events.ui import report_embed
@@ -310,15 +311,15 @@ class EventCommands(app_commands.Group):
         embed.set_footer(text=footer)
         await interaction.edit_original_response(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
-    @app_commands.command(name="премии", description="Рассчитать премии за неделю пропорционально баллам", extras={"access": "admin"})
+    @app_commands.command(name="премии", description="Открыть ведомость премий за неделю по рангам", extras={"access": "admin"})
     @app_commands.default_permissions(administrator=True)
     @app_commands.rename(bank="банк-денег", week="неделя")
-    @app_commands.describe(bank="Банк денег в целых долларах: распределяется весь между участниками",
+    @app_commands.describe(bank="Банк премий в целых долларах",
                            week="Текущая или прошлая неделя по Москве; по умолчанию прошлая")
     @app_commands.choices(week=WEEKS)
     async def payout(self, interaction: discord.Interaction,
                      bank: app_commands.Range[int, 1, 1000000000], week: int = -1):
-        await send_payout(interaction, self.service.store, bank, week)
+        await open_ranked_payout(interaction, self.service.store, bank, week)
 
     @app_commands.command(name="отменить", description="Отменить отчёт и убрать начисление", extras={"access": "manager"})
     @app_commands.rename(number="номер", reason="причина")
@@ -347,32 +348,30 @@ class StatisticsCommands(app_commands.Group):
         super().__init__(name="баллы", description="Баллы, рейтинг и премии семьи")
         self.service = service
 
-    async def show(self, interaction: discord.Interaction, week: int, personal: bool, page: int = 1):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        period = week_range(week)
-        rows = await database_call(self.service.store, "statistics", str(interaction.guild_id), period, str(interaction.user.id) if personal else None, 20, (page - 1) * 20)
-        heading = "Ваше участие" if personal else f"Рейтинг • страница {page}"
-        content = f"**{heading}**\n{display_date(period[0])} — {display_date(period[1])} (Москва, конец не включён)\n"
-        for index, row in enumerate(rows, start=(page - 1) * 20 + 1):
-            prefix = "" if personal else f"{index}. "
-            content += f"{prefix}<@{row['user_id']}> — **{row['points']}** очк., МП: {row['events']}\n"
-        if not rows:
-            content += "Начислений за этот период нет."
-        await interaction.edit_original_response(content=content, allowed_mentions=discord.AllowedMentions.none())
-
     @app_commands.command(name="мои", description="Ваши очки и количество МП")
     @app_commands.rename(week="неделя")
     @app_commands.describe(week="Период по московскому времени")
     @app_commands.choices(week=WEEKS)
     async def personal(self, interaction: discord.Interaction, week: int = 0):
-        await self.show(interaction, week, True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        period = week_range(week)
+        rows = await database_call(self.service.store, "statistics", str(interaction.guild_id), period,
+                                   str(interaction.user.id), 20, 0)
+        content = f"**Ваше участие**\n{display_date(period[0])} — {display_date(period[1])} (Москва, конец не включён)\n"
+        for row in rows:
+            content += f"<@{row['user_id']}> — **{row['points']}** очк., МП: {row['events']}\n"
+        if not rows:
+            content += "Начислений за этот период нет."
+        await interaction.edit_original_response(content=content, allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name="рейтинг", description="Рейтинг участников семьи")
     @app_commands.rename(week="неделя", page="страница")
-    @app_commands.describe(week="Период по московскому времени", page="По 20 участников на страницу")
+    @app_commands.describe(week="Период по московскому времени", page=f"По {RANKING_PAGE_SIZE} участников на страницу")
     @app_commands.choices(week=WEEKS)
     async def ranking(self, interaction: discord.Interaction, week: int = 0, page: app_commands.Range[int, 1, 10000] = 1):
-        await self.show(interaction, week, False, page)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        view = RankingView(self.service.store, interaction, week_range(week))
+        await view.show(interaction.edit_original_response, page)
 
 
 def install_commands(tree: app_commands.CommandTree, service: EventService, guild_id: int):
