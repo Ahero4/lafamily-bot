@@ -9,7 +9,7 @@ import discord
 
 from lafamily.database import Store
 from lafamily.errors import UserError
-from lafamily.modules.events.models import Draft
+from lafamily.modules.events.models import Draft, new_direct_report_request_id
 from lafamily.modules.events.ranked_payouts import (
     PayoutDraftAction,
     open_ranked_payout,
@@ -90,6 +90,29 @@ class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
         published = self.message.edit.call_args.kwargs
         self.assertTrue(published['view'].is_persistent())
         self.assertEqual(self.store.payout_sheet(str(GUILD_ID), 1)['draft_message_id'], str(MESSAGE_ID))
+
+    async def test_opening_with_rules_displays_mp_count_between_points_and_rank(self):
+        guild, admin, channel = map(str, (GUILD_ID, ADMIN_ID, CHANNEL_ID))
+        kind = self.store.set_type(guild, admin, "МП", 10)
+        self.store.create_report(Draft(
+            guild, admin, channel, kind["id"], kind["name"], 10, PERIOD[0],
+            members=[PLAYERS[0]], request_id=new_direct_report_request_id(),
+        ))
+        interaction = self.interaction()
+        with patch("lafamily.modules.events.ranked_payouts.week_range", return_value=PERIOD):
+            await open_ranked_payout(interaction, self.store, 100, -1, rank6_min_mp=1, rank6_min_points=20)
+        sheet = self.store.payout_sheet(guild, 1)
+        payload = await ranked_admin_view(interaction, self.store, sheet)
+        description = payload["embeds"][0].description
+        self.assertIn(f"<@{PLAYERS[0]}> · 20 баллов · 1 МП · 6-й ранг", description)
+        self.assertIn(f"<@{PLAYERS[1]}> · 10 баллов · 0 МП · 5-й ранг", description)
+
+        approved = self.store.transition_payout(guild, admin, sheet["id"], "approved", sheet["revision"])
+        legacy = dict(approved, rows=[
+            {key: value for key, value in row.items() if key != "mp_count"} for row in approved["rows"]
+        ])
+        payload = await ranked_admin_view(interaction, self.store, legacy)
+        self.assertIn(f"<@{PLAYERS[0]}> · 20 баллов · МП —", payload["embeds"][0].description)
 
     async def test_reopening_after_lost_reply_restores_original_draft(self):
         self.lose_at = 1
@@ -205,6 +228,62 @@ class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
         for part in sent:
             self.assertEqual(part['allowed_mentions'].to_dict(), {'parse': []})
             self.assertLessEqual(sum(len(embed) for embed in part['embeds']), 6000)
+
+    async def bank_modal(self, sheet):
+        admin = self.interaction()
+        admin.response.send_modal = AsyncMock()
+        view = (await ranked_admin_view(admin, self.store, sheet))["view"]
+        button = next(item for item in view.children
+                      if isinstance(item, discord.ui.Button) and item.label == "Изменить банк")
+        await button.callback(admin)
+        admin.response.send_modal.assert_awaited_once()
+        return admin.response.send_modal.await_args.args[0]
+
+    async def test_change_bank_rechecks_access_and_updates_original_card(self):
+        sheet = self.prepared()
+        modal = await self.bank_modal(sheet)
+        self.assertEqual(modal.bank.default, "100")
+        modal.bank._value = "250"
+
+        guild_id = str(GUILD_ID)
+        revoked = self.interaction(admin=False)
+        wrong_owner = self.interaction()
+        wrong_owner.user.id += 1
+        for invalid in (revoked, wrong_owner):
+            with self.subTest(user=invalid.user.id, admin=invalid.permissions.administrator):
+                with self.assertRaises(UserError):
+                    await modal.on_submit(invalid)
+        self.assertEqual(self.store.payout_sheet(guild_id, sheet["id"]), sheet)
+        self.message.edit.assert_not_awaited()
+
+        admin = self.interaction()
+        await modal.on_submit(admin)
+        current = self.store.payout_sheet(guild_id, sheet["id"])
+        self.assertEqual((current["bank"], current["revision"]), (250, sheet["revision"] + 1))
+        self.assertEqual(current["draft_message_id"], str(MESSAGE_ID))
+        self.channel.send.assert_not_awaited()
+        public = self.message.edit.await_args.kwargs
+        self.assertIn("$250", public["content"])
+        self.assertIn("$150", public["embeds"][0].description)
+        self.assertIn("$100", public["embeds"][1].description)
+        private = admin.edit_original_response.await_args.kwargs["embeds"][0]
+        self.assertIn("$250", private.description)
+
+    async def test_lost_discord_edit_keeps_bank_and_does_not_apply_stale_retry(self):
+        sheet = self.prepared()
+        modal = await self.bank_modal(sheet)
+        modal.bank._value = "250"
+        self.message.edit.side_effect = OSError("Discord edit response was lost")
+
+        submitted = self.interaction()
+        await modal.on_submit(submitted)
+        current = self.store.payout_sheet(str(GUILD_ID), sheet["id"])
+        self.assertEqual((current["bank"], current["revision"]), (250, sheet["revision"] + 1))
+        self.assertIn("не удалось обновить", submitted.edit_original_response.await_args.kwargs["embeds"][0].description)
+        with self.assertRaises(UserError):
+            await modal.on_submit(self.interaction())
+        self.assertEqual(self.store.payout_sheet(str(GUILD_ID), sheet["id"]), current)
+        self.channel.send.assert_not_awaited()
 
     async def test_admin_picker_displays_receipt_status_for_selected_player(self):
         sheet = self.prepared()

@@ -1,16 +1,19 @@
 """Сообщения отчётов и временная форма выбора состава мероприятия."""
 
 import asyncio
+from dataclasses import replace
 from functools import partial
 import time
 from typing import TYPE_CHECKING
 
+import aiohttp
 import discord
 from discord.utils import escape_markdown, escape_mentions
 
 from lafamily.errors import UserError
+from lafamily.diagnostics import log_error
 from lafamily.async_database import database_call
-from lafamily.modules.events.models import Draft
+from lafamily.modules.events.models import DIRECT_REPORT_REQUEST_PREFIX, Draft
 from lafamily.modules.events.time import display_date
 from lafamily.permissions import require_access_async
 from lafamily.responses import send_error
@@ -126,6 +129,81 @@ def closed_draft(text):
     return {'view': layout, 'allowed_mentions': discord.AllowedMentions.none()}
 
 
+async def show_saved_draft(interaction, report_id):
+    content = f"Отчёт #{report_id} уже сохранён. Откройте его через /мп посмотреть."
+    try:
+        await interaction.edit_original_response(**closed_draft(content))
+    except (discord.HTTPException, aiohttp.ClientError, OSError) as error:
+        log_error("Не удалось убрать кнопки сохранённого отчёта", error)
+    await interaction.followup.send(content, ephemeral=True)
+
+
+class DraftDecisionButton(discord.ui.Button):
+    def is_dispatchable(self) -> bool:
+        # Эти действия обслуживает глобальный обработчик, в том числе для старых сообщений.
+        return False
+
+
+class DraftDecision(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=rf"mp:(?P<action>confirm|discard):(?P<request_id>(?:{DIRECT_REPORT_REQUEST_PREFIX})?"
+             r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+):
+    def __init__(self, item, action, request_id):
+        super().__init__(item)
+        self.action = action
+        self.request_id = request_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(item, match["action"], match["request_id"])
+
+    async def callback(self, interaction: discord.Interaction):
+        try:
+            await self.handle(interaction)
+        except Exception as error:
+            await send_error(interaction, error)
+
+    async def handle(self, interaction: discord.Interaction):
+        client = interaction.client
+        message = interaction.message
+        if (interaction.guild_id != client.config.guild_id or interaction.guild is None
+                or message is None or message.guild is None or message.guild.id != interaction.guild_id
+                or message.author.id != client.user.id):
+            raise UserError("Черновик недоступен на этом сервере.")
+        if client.backups.restoring:
+            raise UserError("Дождитесь завершения восстановления базы.")
+
+        service = client.events
+        guild_id = str(interaction.guild_id)
+        for view in service.views.values():
+            if view.draft.guild_id == guild_id and view.draft.request_id == self.request_id:
+                if (view.message is None or view.message.id != message.id
+                        or view.message.channel.id != message.channel.id):
+                    raise UserError("Карточка черновика недоступна. Повторите действие.")
+                await view.dispatch(self.action, interaction)
+                return
+
+        await interaction.response.defer()
+        source = message.interaction_metadata
+        if source is None:
+            source = getattr(message, "interaction", None)
+        creation_types = (discord.InteractionType.application_command, discord.InteractionType.modal_submit)
+        owner = source.user.id if source and source.type in creation_types else None
+        level = "organizer" if interaction.user.id == owner else "manager"
+        await require_access_async(interaction, service.store, level)
+        report_id = await database_call(service.store, "report_number_by_request", guild_id, self.request_id)
+        if report_id is not None:
+            await show_saved_draft(interaction, report_id)
+            return
+        if self.action == "confirm":
+            raise UserError(
+                "Черновик истёк или его состав не был сохранён до перезапуска. "
+                "Закройте карточку кнопкой «Отменить черновик»."
+            )
+        await interaction.edit_original_response(**closed_draft("Карточка черновика закрыта."))
+
+
 class ReportView(discord.ui.LayoutView):
     """Черновик живёт 1 час; им управляют автор и руководство сервера."""
 
@@ -143,6 +221,8 @@ class ReportView(discord.ui.LayoutView):
         self.service = service
         self.draft = draft
         self.expires_at = time.monotonic() + 3600
+        self.persisted = False
+        self.publication_pending = False
         self.lock = asyncio.Lock()
         self.finished = False
         self.needs_refresh = False
@@ -153,6 +233,15 @@ class ReportView(discord.ui.LayoutView):
         self.page = 0
         self.roster_snapshot = tuple(draft.members)
         self.roster_revision = 0
+        self.confirm = DraftDecisionButton(label="Подтвердить отчёт", custom_id="confirm",
+                                           style=discord.ButtonStyle.success, disabled=True)
+        self.confirm.callback = self.confirm_report
+        self.discard = DraftDecisionButton(label="Отменить черновик", custom_id="discard",
+                                           style=discord.ButtonStyle.danger)
+        self.discard.callback = self.discard_report
+        self.confirm_row.clear_items()
+        for button in (self.confirm, self.clear, self.discard, self.allow_duplicate):
+            self.confirm_row.add_item(button)
         self.controls = [self.add_row, self.confirm_row, self.join_row]
         if draft.win_enabled:
             self.controls.append(self.outcome_row)
@@ -171,6 +260,11 @@ class ReportView(discord.ui.LayoutView):
 
     async def validate(self, interaction: discord.Interaction, *, removal=False):
         self.check_open(interaction)
+        await self.validate_access(interaction, removal=removal)
+
+    async def validate_access(self, interaction: discord.Interaction, *, removal=False):
+        if str(interaction.guild_id) != self.draft.guild_id:
+            raise UserError("Черновик относится к другому серверу.")
         # Любой организатор может убрать игрока. Остальные действия в чужом черновике доступны руководству.
         # Права читаются заново при каждом действии, включая открытые ранее меню.
         level = "organizer" if removal or str(interaction.user.id) == self.draft.organizer_id else "manager"
@@ -238,17 +332,46 @@ class ReportView(discord.ui.LayoutView):
             self.add_item(row)
         return {'view': self, 'allowed_mentions': discord.AllowedMentions.none()}
 
-    async def edit_layout(self, edit, members=None, *, page=None, notice=None):
-        # Discord.py хранит обработчики прежних кнопок. При сбое возвращаем эти же объекты,
-        # чтобы на опубликованной карточке можно было повторить нажатие.
+    async def save_state(self, draft, page, revision, pending, *, needs_refresh):
+        await database_call(self.service.store, "update_report_draft",
+                            draft, page, revision, pending, needs_refresh)
+
+    async def mark_shown(self):
+        self.publication_pending = False
+        if self.persisted:
+            self.needs_refresh = True
+            try:
+                await self.save_state(self.draft, self.page, self.roster_revision, self.pending, needs_refresh=False)
+            except Exception as error:
+                log_error("Не удалось отметить показ версии черновика", error)
+                return
+        self.needs_refresh = False
+
+    async def edit_layout(self, edit, *, page=None, notice=None, pending=None, **changes):
+        # До отправки сохраняем полный снимок. Если процесс оборвётся между SQLite и Discord,
+        # первое подтверждение покажет сохранённое состояние и попросит проверить его.
         previous = self.children
         position = self.page, self.roster_snapshot, self.roster_revision
         confirm_disabled = self.confirm.disabled
         defaults = [option.default for option in self.select_outcome.options]
-        if page is not None:
-            self.page = max(0, page)
+        old_draft, old_pending = self.draft, self.pending
+        draft = replace(old_draft, **changes) if changes else old_draft
+        pending = old_pending if pending is None else pending
+        attempted_save = False
+        attempted_edit = False
         try:
-            await edit(**self.payload(members, notice))
+            if page is not None:
+                self.page = max(0, page)
+            self.draft, self.pending = draft, pending
+            try:
+                payload = self.payload(notice=notice)
+            finally:
+                self.draft, self.pending = old_draft, old_pending
+            if self.persisted:
+                attempted_save = True
+                await self.save_state(draft, self.page, self.roster_revision, pending, needs_refresh=True)
+            attempted_edit = True
+            await edit(**payload)
         except BaseException:
             self.page, self.roster_snapshot, self.roster_revision = position
             self.confirm.disabled = confirm_disabled
@@ -257,15 +380,28 @@ class ReportView(discord.ui.LayoutView):
             self.clear_items()
             for child in previous:
                 self.add_item(child)
-            self.needs_refresh = True
+            if attempted_edit:
+                self.needs_refresh = True
+            if attempted_save:
+                try:
+                    await self.save_state(old_draft, position[0], position[2], old_pending,
+                                          needs_refresh=self.needs_refresh)
+                except Exception as error:
+                    self.needs_refresh = True
+                    log_error("Не удалось восстановить прежнюю версию черновика", error)
             raise
+
+        # Нажатие, снимок для сайта и следующая запись используют тот же объект Draft.
+        for field, value in changes.items():
+            setattr(old_draft, field, value)
+        self.pending = pending
+        await self.mark_shown()
 
     async def show_page(self, interaction, *, page=None):
         await interaction.response.defer()
         async with self.lock:
             self.check_open(interaction)
             await self.edit_layout(interaction.edit_original_response, page=page)
-            self.needs_refresh = False
 
     async def remove_player(self, interaction, *, player, revision):
         await interaction.response.defer()
@@ -278,14 +414,12 @@ class ReportView(discord.ui.LayoutView):
             if revision != self.roster_revision or player not in self.draft.members:
                 raise UserError('Состав изменился. Выберите участника в текущем списке.')
             members = [member for member in self.draft.members if member != player]
-            await self.update_members(interaction, members)
-            self.draft.duplicate_ack = ''
-
+            await self.update_members_with(interaction.edit_original_response, members, duplicate_ack="")
 
     def finish(self):
         self.finished = True
         for item in self.walk_children():
-            if item.is_dispatchable():
+            if item.is_dispatchable() or isinstance(item, DraftDecisionButton):
                 item.disabled = True
         if self.expiry_handle:
             self.expiry_handle.cancel()
@@ -294,13 +428,21 @@ class ReportView(discord.ui.LayoutView):
         if self.service.views.get(key) is self:
             self.service.views.pop(key)
 
-    def bind(self, interaction: discord.Interaction):
+    def bind(self, interaction: discord.Interaction | None):
         self.original = interaction
         if self.expiry_handle is None:
             self.expiry_handle = asyncio.get_running_loop().call_later(
                 max(0, self.expires_at - time.monotonic()), lambda: asyncio.create_task(self.on_timeout()))
 
+    async def delete_snapshot(self) -> bool:
+        if not self.persisted:
+            return True
+        deleted = await database_call(self.service.store, "delete_report_draft", self.draft.guild_id, self.draft.request_id)
+        self.persisted = False
+        return deleted
+
     async def retire(self, reason: str):
+        await self.delete_snapshot()
         self.finish()
         if self.message is not None or self.original:
             try:
@@ -309,7 +451,6 @@ class ReportView(discord.ui.LayoutView):
                 else:
                     await self.original.edit_original_response(**closed_draft(reason))
             except Exception as error:
-                from lafamily.diagnostics import log_error
                 log_error("Не удалось отключить старый черновик", error)
 
     async def on_timeout(self):
@@ -326,56 +467,55 @@ class ReportView(discord.ui.LayoutView):
             raise UserError("Отчёт обрабатывается. Дождитесь результата.")
         async with self.lock:
             await interaction.response.defer()
+            if action == "discard":
+                if self.finished:
+                    raise UserError("Черновик уже обработан.")
+                await self.validate_access(interaction)
+                deleted = await self.delete_snapshot()
+                self.finish()
+                if not deleted:
+                    report_id = await database_call(self.service.store, "report_number_by_request",
+                                                    self.draft.guild_id, self.draft.request_id)
+                    if report_id is not None:
+                        await show_saved_draft(interaction, report_id)
+                        return
+                    content = "Карточка черновика закрыта."
+                else:
+                    content = "Черновик отменён. Очки не начислялись."
+                await interaction.edit_original_response(**closed_draft(content))
+                return
             await self.validate(interaction)
             self.original = interaction
             if getattr(interaction, "message", None) is not None:
                 self.message = interaction.message
-            if action == "discard":
-                self.finish()
-                await interaction.edit_original_response(**closed_draft("Черновик отменён. Очки не начислялись."))
-                return
             if action == 'allow_duplicate':
-                self.draft.enforce_duplicates = True
                 key, matches = await database_call(self.service.store, 'duplicate_report_key', self.draft)
                 if not matches:
                     raise UserError('Похожих отчётов нет. Используйте обычное подтверждение.')
                 notice = 'Разрешён отдельный отчёт при наличии похожих: ' + ', '.join(f'#{n}' for n in matches)
-                await self.edit_layout(interaction.edit_original_response, notice=notice + '. Проверьте состав перед подтверждением.')
-                self.draft.duplicate_ack = key
+                await self.edit_layout(interaction.edit_original_response, enforce_duplicates=True,
+                                       duplicate_ack=key, notice=notice + '. Проверьте состав перед подтверждением.')
                 return
             if action == "reject_pending":
                 # Отклонение — отдельное явное действие организатора, а не побочный эффект сохранения.
-                previous = self.pending
-                self.pending = []
-                try:
-                    await self.edit_layout(interaction.edit_original_response, notice="Оставшиеся заявки отклонены. Проверьте подтверждённый состав.")
-                except BaseException:
-                    self.pending = previous
-                    raise
+                await self.edit_layout(interaction.edit_original_response, pending=[],
+                                       notice="Оставшиеся заявки отклонены. Проверьте подтверждённый состав.")
                 return
-            if action in ("outcome", "mvp"):
-                # Изменения сериализуются с составом и подтверждением. При сетевом
-                # сбое откатываем непоказанный выбор, сохраняя снимок ставок.
-                old = (self.draft.outcome, self.draft.win_bonus, self.draft.mvp_id, self.draft.mvp_bonus)
-                if action == "outcome":
-                    if not self.draft.win_enabled or selected not in ("win", "no_win"):
-                        raise UserError("Выбор результата недоступен.")
-                    self.draft.outcome = selected
-                    self.draft.win_bonus = self.draft.available_win_bonus if selected == "win" else 0
-                else:
-                    if not self.draft.available_mvp_bonus:
-                        raise UserError("Награда MVP не настроена для этого вида МП.")
-                    member = selected[0] if selected else None
-                    if member and (member.bot or str(member.id) not in self.draft.members):
-                        raise UserError("MVP должен быть участником состава и не быть ботом. Сначала добавьте его в состав.")
-                    self.draft.mvp_id = str(member.id) if member else None
-                    self.draft.mvp_bonus = self.draft.available_mvp_bonus if member else 0
-                try:
-                    await self.edit_layout(interaction.edit_original_response)
-                except BaseException:
-                    self.draft.outcome, self.draft.win_bonus, self.draft.mvp_id, self.draft.mvp_bonus = old
-                    raise
-                self.needs_refresh = False
+            if action == "outcome":
+                if not self.draft.win_enabled or selected not in ("win", "no_win"):
+                    raise UserError("Выбор результата недоступен.")
+                win_bonus = self.draft.available_win_bonus if selected == "win" else 0
+                await self.edit_layout(interaction.edit_original_response, outcome=selected, win_bonus=win_bonus)
+                return
+            if action == "mvp":
+                if not self.draft.available_mvp_bonus:
+                    raise UserError("Награда MVP не настроена для этого вида МП.")
+                member = selected[0] if selected else None
+                if member and (member.bot or str(member.id) not in self.draft.members):
+                    raise UserError("MVP должен быть участником состава и не быть ботом. Сначала добавьте его в состав.")
+                await self.edit_layout(interaction.edit_original_response,
+                                       mvp_id=str(member.id) if member else None,
+                                       mvp_bonus=self.draft.available_mvp_bonus if member else 0)
                 return
             if action == "clear":
                 members = []
@@ -392,7 +532,6 @@ class ReportView(discord.ui.LayoutView):
                     # После неоднозначного сетевого сбоя сначала показываем сохранённый состав.
                     await self.edit_layout(interaction.edit_original_response,
                         notice="Состав заново показан после ошибки связи. Проверьте его и подтвердите ещё раз.")
-                    self.needs_refresh = False
                     return
                 content = await self.service.confirm(interaction, self)
                 await interaction.edit_original_response(**closed_draft(content))
@@ -402,19 +541,12 @@ class ReportView(discord.ui.LayoutView):
     async def update_members(self, interaction, members):
         await self.update_members_with(interaction.edit_original_response, members)
 
-    async def update_members_with(self, edit, members):
-        previous_mvp = (self.draft.mvp_id, self.draft.mvp_bonus)
+    async def update_members_with(self, edit, members, *, pending=None, **changes):
+        pending = self.pending if pending is None else pending
         if self.draft.mvp_id not in members:
-            self.draft.mvp_id, self.draft.mvp_bonus = None, 0
-        try:
-            await self.edit_layout(edit, members)
-        except BaseException:
-            self.draft.mvp_id, self.draft.mvp_bonus = previous_mvp
-            raise
-        # Состав меняется только после успешного показа пользователю.
-        self.draft.members = members
-        self.pending = [member for member in self.pending if member not in members]
-        self.needs_refresh = False
+            changes.update(mvp_id=None, mvp_bonus=0)
+        await self.edit_layout(edit, members=members,
+                               pending=[member for member in pending if member not in members], **changes)
 
     @join_row.button(label="Участвовать", custom_id="join", style=discord.ButtonStyle.success)
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -446,14 +578,9 @@ class ReportView(discord.ui.LayoutView):
     async def leave_members(self, edit, member_id):
         if member_id not in self.draft.members and member_id not in self.pending:
             return False
-        old_pending = self.pending
-        self.pending = [member for member in old_pending if member != member_id]
-        try:
-            await self.update_members_with(edit, [member for member in self.draft.members if member != member_id])
-        except BaseException:
-            self.pending = old_pending
-            raise
-        self.draft.duplicate_ack = ''
+        await self.update_members_with(edit, [member for member in self.draft.members if member != member_id],
+                                       pending=[member for member in self.pending if member != member_id],
+                                       duplicate_ack="")
         return True
 
     @join_row.button(label="Выйти", custom_id="leave", style=discord.ButtonStyle.danger)
@@ -498,18 +625,9 @@ class ReportView(discord.ui.LayoutView):
                 raise UserError("Общий состав превышает 100 участников. Состав не изменён.")
             if self.message is None:
                 raise UserError("Сообщение черновика недоступно. Откройте выбор канала из отчёта заново.")
-            old_voice = self.draft.voice_channel_id
             added = len(members) - len(self.draft.members)
-            self.draft.voice_channel_id = str(channel.id)
-            try:
-                # Обновляем общий черновик через bot API, а не личное окно выбора канала.
-                await self.edit_layout(self.message.edit, members)
-            except BaseException:
-                self.draft.voice_channel_id = old_voice
-                raise
-            self.draft.members = members
-            self.pending = [member for member in self.pending if member not in members]
-            self.needs_refresh = False
+            # Обновляем общий черновик через bot API, а не личное окно выбора канала.
+            await self.update_members_with(self.message.edit, members, voice_channel_id=str(channel.id))
         await interaction.edit_original_response(
             content=f"Из <#{channel.id}> добавлено: {added}. Всего в составе: {len(members)}. "
                     "Проверьте общий черновик и подтвердите отчёт, когда он готов.",
@@ -519,16 +637,14 @@ class ReportView(discord.ui.LayoutView):
     async def select_members(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
         await self.dispatch("add", interaction, select.values)
 
-    @confirm_row.button(label="Подтвердить отчёт", custom_id="confirm", style=discord.ButtonStyle.success, disabled=True)
-    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def confirm_report(self, interaction: discord.Interaction):
         await self.dispatch("confirm", interaction)
 
     @confirm_row.button(label="Очистить состав", custom_id="clear", style=discord.ButtonStyle.secondary)
     async def clear(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.dispatch("clear", interaction)
 
-    @confirm_row.button(label="Отменить черновик", custom_id="discard", style=discord.ButtonStyle.danger)
-    async def discard(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def discard_report(self, interaction: discord.Interaction):
         await self.dispatch("discard", interaction)
 
     @confirm_row.button(label='Разрешить похожий отчёт', custom_id='allow_duplicate', style=discord.ButtonStyle.secondary)

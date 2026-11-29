@@ -6,10 +6,11 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from lafamily.database import Store
 from lafamily.errors import UserError
-from lafamily.modules.events.models import Draft
+from lafamily.modules.events.models import Draft, new_direct_report_request_id
 from lafamily.modules.events.payout_calculation import ranked_payout_preview
 from lafamily.modules.events.time import week_range
 
@@ -64,14 +65,17 @@ class RankedPayoutStoreTests(unittest.TestCase):
         self.addCleanup(lambda: self.store.close())
         self.kind = self.store.set_type(GUILD, ADMIN, "МП", 10)
 
-    def report(self, period=PERIOD, members=(FIRST, SECOND)):
-        return self.store.create_report(Draft(
+    def report(self, period=PERIOD, members=(FIRST, SECOND), *, direct=False, occurred_at=None):
+        draft = Draft(
             guild_id=GUILD, organizer_id=ADMIN, channel_id=CHANNEL, type_id=self.kind["id"],
-            type_name="МП", points=10, occurred_at=period[0], members=list(members),
-        ))
+            type_name="МП", points=10, occurred_at=occurred_at or period[0], members=list(members),
+        )
+        if direct:
+            draft.request_id = new_direct_report_request_id()
+        return self.store.create_report(draft)
 
-    def draft(self, request="draft", period=PERIOD):
-        return self.store.create_ranked_payout(GUILD, ADMIN, request, period, 100, CHANNEL)
+    def draft(self, request="draft", period=PERIOD, **thresholds):
+        return self.store.create_ranked_payout(GUILD, ADMIN, request, period, 100, CHANNEL, **thresholds)
 
     def edit(self, sheet, member, action):
         return self.store.edit_ranked_payout(GUILD, ADMIN, sheet["id"], sheet["revision"], member, action)
@@ -101,6 +105,129 @@ class RankedPayoutStoreTests(unittest.TestCase):
         self.assertEqual([row["amount"] for row in sheet["rows"]], [100, None])
         with self.assertRaises(UserError):
             self.edit(sheet, SECOND, "restore")
+
+    def test_change_bank_preserves_bound_draft_and_freezes_recalculated_amounts(self):
+        self.report(members=(FIRST, SECOND, THIRD))
+        sheet = self.edit(self.edit(self.edit(self.draft(), FIRST, "6"), SECOND, "5"), THIRD, "exclude")
+        number = sheet["id"]
+        sheet = self.store.bind_payout_draft(GUILD, number, CHANNEL, MESSAGE)
+
+        for guild, revision, bank in (
+            (GUILD, sheet["revision"] - 1, 250),
+            (GUILD, sheet["revision"], 0),
+            (GUILD, sheet["revision"], 1_000_000_001),
+            ("other", sheet["revision"], 250),
+        ):
+            with self.subTest(guild=guild, revision=revision, bank=bank), self.assertRaises(UserError):
+                self.store.change_ranked_payout_bank(guild, ADMIN, number, revision, bank)
+        self.assertEqual(self.store.payout_sheet(GUILD, number), sheet)
+
+        changed = self.store.change_ranked_payout_bank(GUILD, ADMIN, number, sheet["revision"], 250)
+        self.assertEqual((changed["id"], changed["bank"], changed["state"]), (number, 250, "prepared"))
+        self.assertEqual((changed["draft_channel_id"], changed["draft_message_id"]), (CHANNEL, MESSAGE))
+        self.assertEqual(changed["revision"], sheet["revision"] + 1)
+        self.assertEqual(changed["rows"], sheet["rows"])
+        repeated = self.store.change_ranked_payout_bank(GUILD, ADMIN, number, changed["revision"], 250)
+        self.assertEqual(repeated, changed)
+        self.assertEqual(len(self.store.payout_sheets(GUILD)), 1)
+        with self.assertRaises(UserError):
+            self.approve(sheet)
+        approved = self.approve(changed)
+        self.assertEqual({row["user_id"]: row["amount"] for row in approved["rows"]},
+                         {FIRST: 150, SECOND: 100, THIRD: None})
+
+    def test_bank_cannot_change_after_approval(self):
+        self.report()
+        draft = self.edit(self.edit(self.draft(), FIRST, "6"), SECOND, "5")
+        approved = self.approve(draft)
+        with self.assertRaises(UserError):
+            self.store.change_ranked_payout_bank(GUILD, ADMIN, approved["id"], approved["revision"], 150)
+        self.assertEqual(self.store.payout_sheet(GUILD, approved["id"]), approved)
+        paid = self.store.transition_payout(GUILD, ADMIN, approved["id"], "paid")
+        with self.assertRaises(UserError):
+            self.store.change_ranked_payout_bank(GUILD, ADMIN, paid["id"], paid["revision"], 150)
+        self.assertEqual(self.store.payout_sheet(GUILD, paid["id"]), paid)
+
+    def test_automatic_ranks_use_optional_minimums_and_weekly_mp_snapshot(self):
+        active = self.report(direct=True)
+        self.report(members=(FIRST,), direct=True)
+        self.report(members=(SECOND, THIRD))
+        self.report(members=(SECOND,))
+        self.report(PREVIOUS, members=(SECOND,), direct=True)
+        self.report(members=(SECOND,), direct=True, occurred_at=PERIOD[1])
+        cancelled = self.report(members=(SECOND,), direct=True)
+        self.store.cancel_report(GUILD, ADMIN, cancelled["id"], "Не состоялось")
+        other_kind = self.store.set_type("other", ADMIN, "МП", 10)
+        self.store.create_report(Draft(
+            "other", ADMIN, CHANNEL, other_kind["id"], "МП", 10, PERIOD[0],
+            members=[THIRD], request_id=new_direct_report_request_id(),
+        ))
+        self.store.configure_barn(GUILD, ADMIN, 7)
+        with patch("lafamily.database.timestamp", return_value=PERIOD[0]):
+            self.store.create_barn_collection(GUILD, ADMIN, FIRST, CHANNEL, "barn-report", 10000)
+
+        cases = (
+            ("mp", {"rank6_min_mp": 2}, {FIRST: 6, SECOND: 5, THIRD: 5}),
+            ("points", {"rank6_min_points": 30}, {FIRST: 5, SECOND: 6, THIRD: 5}),
+            ("both", {"rank6_min_mp": 2, "rank6_min_points": 30}, {FIRST: 5, SECOND: 5, THIRD: 5}),
+            ("exact", {"rank6_min_mp": 2, "rank6_min_points": 27}, {FIRST: 6, SECOND: 5, THIRD: 5}),
+        )
+        for request, thresholds, ranks in cases:
+            with self.subTest(request=request):
+                sheet = self.draft(request, **thresholds)
+                self.assertEqual({row["user_id"]: row["rank"] for row in sheet["rows"]}, ranks)
+                self.assertEqual({row["user_id"]: (row["mp_count"], row["points"]) for row in sheet["rows"]},
+                                 {FIRST: (2, 27), SECOND: (1, 30), THIRD: (0, 10)})
+
+        manual = self.edit(sheet, SECOND, "6")
+        self.store.cancel_report(GUILD, ADMIN, active["id"], "После создания ведомости")
+        self.assertEqual(self.store.payout_sheet(GUILD, manual["id"])["rows"], manual["rows"])
+        self.assertEqual(next(row for row in manual["rows"] if row["user_id"] == SECOND)["rank"], 6)
+
+    def test_pending_creation_distinguishes_no_rule_zero_and_changed_thresholds(self):
+        self.report()
+        manual = self.draft("without-rule")
+        self.assertTrue(all(row["rank"] is None for row in manual["rows"]))
+        self.assertEqual(self.draft("without-rule-retry")["id"], manual["id"])
+        by_mp = self.draft("zero-mp", rank6_min_mp=0)
+        by_points = self.draft("zero-points", rank6_min_points=0)
+        stricter = self.draft("positive-mp", rank6_min_mp=1)
+        self.assertEqual(len({manual["id"], by_mp["id"], by_points["id"], stricter["id"]}), 4)
+        self.assertEqual(self.draft("same-zero-mp", rank6_min_mp=0)["id"], by_mp["id"])
+        self.assertEqual(self.draft("same-zero-points", rank6_min_points=0)["id"], by_points["id"])
+        self.assertTrue(all(row["rank"] == 6 for row in by_mp["rows"] + by_points["rows"]))
+        self.assertTrue(all(row["rank"] == 5 for row in stricter["rows"]))
+
+        changed = self.store.change_ranked_payout_bank(GUILD, ADMIN, by_mp["id"], by_mp["revision"], 200)
+        recovered = self.draft("original-request-retried-after-bank-change", rank6_min_mp=0)
+        self.assertEqual(recovered, changed)
+        self.assertEqual(recovered["bank"], 200)
+        self.assertEqual(len(self.store.payout_sheets(GUILD)), 4)
+
+    def test_legacy_mp_backfill_snapshots_only_prepared_rows(self):
+        self.report(PREVIOUS, direct=True)
+        historical = self.edit(self.edit(self.draft("historical", PREVIOUS), FIRST, "6"), SECOND, "5")
+        approved = self.approve(historical)
+        active = self.report(direct=True)
+        draft = self.edit(self.edit(self.draft(), FIRST, "6"), SECOND, "exclude")
+        for sheet in (draft, approved):
+            rows = [{key: value for key, value in row.items() if key != "mp_count"} for row in sheet["rows"]]
+            self.store.db.execute("UPDATE payout_sheets SET rows_json=? WHERE id=?",
+                                  (json.dumps(rows), sheet["id"]))
+        legacy_draft = self.store.payout_sheet(GUILD, draft["id"])
+        legacy_approved = self.store.payout_sheet(GUILD, approved["id"])
+
+        self.store.close()
+        self.store = Store(self.file)
+        backfilled = self.store.payout_sheet(GUILD, draft["id"])
+        self.assertEqual(backfilled["rows"], [dict(row, mp_count=1) for row in legacy_draft["rows"]])
+        self.assertEqual(backfilled["bank"], legacy_draft["bank"])
+        self.assertEqual(self.store.payout_sheet(GUILD, approved["id"]), legacy_approved)
+
+        self.store.cancel_report(GUILD, ADMIN, active["id"], "После миграции")
+        self.store.close()
+        self.store = Store(self.file)
+        self.assertEqual(self.store.payout_sheet(GUILD, draft["id"]), backfilled)
 
     def test_previous_rank_inherited_but_exclusion_does_not_carry_over(self):
         self.report(PREVIOUS)

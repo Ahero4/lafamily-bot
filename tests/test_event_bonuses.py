@@ -104,7 +104,16 @@ class BonusCommandTests(unittest.IsolatedAsyncioTestCase):
         self.commands=EventCommands(self.service)
 
     def interaction(self,role='organizer'):
-        return SimpleNamespace(guild_id=int(G),channel_id=int(C),user=SimpleNamespace(id=int(A),roles=[SimpleNamespace(id=role)]),guild=SimpleNamespace(),channel=SimpleNamespace(get_partial_message=MagicMock(return_value=SimpleNamespace(edit=AsyncMock()))),permissions=discord.Permissions.none(),response=SimpleNamespace(defer=AsyncMock()),edit_original_response=AsyncMock())
+        channel = SimpleNamespace(id=int(C))
+        channel.get_partial_message = MagicMock(side_effect=lambda message_id: SimpleNamespace(
+            id=message_id, channel=channel, edit=AsyncMock()))
+        return SimpleNamespace(
+            guild_id=int(G), channel_id=int(C), guild=SimpleNamespace(), channel=channel,
+            user=SimpleNamespace(id=int(A), roles=[SimpleNamespace(id=role)]),
+            permissions=discord.Permissions.none(), response=SimpleNamespace(defer=AsyncMock()),
+            original_response=AsyncMock(return_value=SimpleNamespace(id=1001)),
+            edit_original_response=AsyncMock(),
+        )
 
     async def test_organizer_can_add_and_update_type(self):
         with self.assertRaises(UserError):

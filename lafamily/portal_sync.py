@@ -64,7 +64,8 @@ class PortalSync:
     def drafts(self):
         return {
             'draft:' + str(view.message.id): view for view in self.client.events.views.values()
-            if view.message and not view.finished and time.monotonic() < view.expires_at
+            if view.message and not view.finished and not view.publication_pending
+            and time.monotonic() < view.expires_at
             and str(view.message.channel.id) in self.channels and view.draft.guild_id == self.guild
             and view.draft.request_id.startswith(DIRECT_REPORT_REQUEST_PREFIX)
         }
@@ -169,6 +170,7 @@ class PortalSync:
                         except discord.HTTPException as error:
                             logger.warning('Обновление карточки МП отложено (Discord %s)', error.status)
                     if not verify and time.monotonic() >= next_scan:
+                        await self.client.events.resume_publications(self.client)
                         verify = await self.db('portal_active_cards', self.guild, self.channels)
                         next_scan = time.monotonic() + 300
                     if verify:
@@ -196,6 +198,8 @@ class PortalSync:
             view = self.drafts().get(event_id)
             if view:
                 channel = view.message.channel
+                if isinstance(channel, discord.PartialMessageable):
+                    channel = guild.get_channel_or_thread(channel.id) or await guild.fetch_channel(channel.id)
             else:
                 if not re.fullmatch(r'[1-9][0-9]{0,17}', event_id):
                     raise UserError('Мероприятие закрыто или недоступно.')

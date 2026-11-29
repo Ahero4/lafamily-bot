@@ -169,11 +169,19 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(add["options"][0]["autocomplete"])
             self.assertTrue(add["options"][0]["required"])
             self.assertTrue(all(not item.get("required", False) for item in add["options"][1:]))
-            payout = next(item for item in data["баллы"]["options"] if item["name"] == "премии")
-            self.assertEqual([p["name"] for p in payout["options"]], ["банк-денег", "неделя"])
-            self.assertTrue(payout["options"][0]["required"])
-            self.assertFalse(payout["options"][1].get("required", False))
-            self.assertEqual({c["value"] for c in payout["options"][1]["choices"]}, {0, -1})
+            points = data["баллы"]["options"]
+            payout = next(item for item in points if item["name"] == "премии")
+            sheets = next(item for item in points if item["name"] == "ведомости")
+            prepare = next(item for item in sheets["options"] if item["name"] == "создать")
+            for command, bank in ((payout, "банк-денег"), (prepare, "банк")):
+                with self.subTest(command=command["name"]):
+                    options = command["options"]
+                    self.assertEqual([p["name"] for p in options],
+                                     [bank, "неделя", "мп-для-6-ранга", "баллы-для-6-ранга"])
+                    self.assertTrue(options[0]["required"])
+                    self.assertTrue(all(not option.get("required", False) for option in options[1:]))
+                    self.assertEqual({choice["value"] for choice in options[1]["choices"]}, {0, -1})
+                    self.assertEqual([option["min_value"] for option in options[2:]], [0, 0])
             report = next(item for item in event if item["name"] == "создать")
             self.assertEqual([item["name"] for item in report["options"]], ["вид", "дата", "примечание", "голосовой-канал"])
             self.assertTrue(report["options"][0]["autocomplete"])

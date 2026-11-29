@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import time
 
+import aiohttp
 import discord
 
 from lafamily.database import Store
@@ -78,6 +80,11 @@ class EventService:
 
     async def new_view_async(self, draft: Draft) -> ReportView:
         previous = self.views.get((draft.guild_id, draft.organizer_id))
+        if previous and previous.persisted:
+            if previous.lock.locked():
+                raise UserError("Предыдущий отчёт ещё сохраняется. Дождитесь результата.")
+            async with previous.lock:
+                await previous.delete_snapshot()
         # Регистрируем замену до сетевого ожидания, чтобы поздний запрос оставался текущим.
         view = self.new_view(draft)
         if previous:
@@ -85,6 +92,81 @@ class EventService:
         if view.finished:
             raise UserError("Черновик уже заменён более новым запросом. Используйте последний отчёт.")
         return view
+
+    async def publish_draft(self, interaction: discord.Interaction, draft: Draft):
+        original = await interaction.original_response()
+        view = await self.new_view_async(draft)
+        async with view.lock:
+            try:
+                await database_call(self.store, "begin_report_draft", draft, str(interaction.channel_id),
+                                    str(original.id), time.time() + max(0, view.expires_at - time.monotonic()),
+                                    needs_refresh=True)
+            except BaseException:
+                view.finish()
+                raise
+            view.persisted = True
+            view.publication_pending = view.needs_refresh = True
+            view.message = interaction.channel.get_partial_message(original.id)
+            view.bind(interaction)
+            await interaction.edit_original_response(**view.payload())
+            await view.mark_shown()
+
+    async def restore(self, client):
+        guild_id = client.config.guild_id
+        if client.startup_notice:
+            await database_call(self.store, "clear_report_drafts", str(guild_id))
+            return
+        for row in await database_call(self.store, "open_report_drafts", str(guild_id)):
+            remaining = row["expires_at"] - time.time()
+            if remaining <= 0:
+                continue
+            view = self.new_view(row["draft"])
+            view.persisted = True
+            view.timeout = None
+            view.expires_at = time.monotonic() + remaining
+            view.page = row["page"]
+            view.roster_revision = row["revision"]
+            view.pending = row["pending"]
+            view.publication_pending = True
+            view.needs_refresh = row["needs_refresh"]
+            channel = client.get_partial_messageable(int(row["card_channel_id"]), guild_id=guild_id)
+            view.message = channel.get_partial_message(int(row["message_id"]))
+            view.payload()
+            view.bind(None)
+            client.add_view(view, message_id=view.message.id)
+
+    async def resume_publications(self, client):
+        for view in list(self.views.values()):
+            if not view.publication_pending or not view.message:
+                continue
+            async with view.lock:
+                if not view.publication_pending or view.finished or time.monotonic() >= view.expires_at:
+                    continue
+                try:
+                    message = await view.message.fetch()
+                    if message.author.id == client.user.id:
+                        if message.flags.loading and view.needs_refresh and not message.components:
+                            await view.edit_layout(message.edit)
+                            continue
+                        layout = discord.ui.LayoutView.from_message(message)
+                        if any(getattr(item, "custom_id", None) == view.discard.custom_id
+                               for item in layout.walk_children()):
+                            view.publication_pending = False
+                            continue
+                    await view.delete_snapshot()
+                    view.finish()
+                except discord.NotFound:
+                    await view.delete_snapshot()
+                    view.finish()
+                except (discord.HTTPException, aiohttp.ClientError, OSError) as error:
+                    log_error("Не удалось проверить публикацию черновика", error)
+
+    async def deleted(self, guild_id, message_ids):
+        for view in list(self.views.values()):
+            if view.draft.guild_id == str(guild_id) and view.message and view.message.id in message_ids:
+                async with view.lock:
+                    await view.delete_snapshot()
+                    view.finish()
 
     async def confirm(self, interaction: discord.Interaction, view: ReportView) -> str:
         draft = view.draft
@@ -109,7 +191,10 @@ class EventService:
         if any(member is None or member.bot for member in members):
             raise UserError("Часть состава недоступна на сервере. Очистите состав и выберите участников заново.")
         draft.enforce_duplicates = True
-        report = await database_call(self.store, "create_report", draft)
+        if getattr(view, "persisted", False):
+            report = await database_call(self.store, "create_report", draft, require_open_draft=True)
+        else:
+            report = await database_call(self.store, "create_report", draft)
         view.finish()
         # Сначала сохраняем начисление. Сбой публикации не должен потерять отчёт.
         published = False

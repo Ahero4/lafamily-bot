@@ -244,12 +244,12 @@ async def _publish_part(interaction, store, channel, sheet, part, payload):
     return message_id, message
 
 
-async def open_ranked_payout(interaction, store, bank, week):
+async def open_ranked_payout(interaction, store, bank, week, *, rank6_min_mp=None, rank6_min_points=None):
     channel = await _defer_admin_post(interaction, store)
     guild_id, channel_id = str(interaction.guild_id), str(interaction.channel_id)
     sheet = await database_call(
         store, 'create_ranked_payout', guild_id, str(interaction.user.id), str(interaction.id),
-        week_range(week), bank, channel_id,
+        week_range(week), bank, channel_id, rank6_min_mp=rank6_min_mp, rank6_min_points=rank6_min_points,
     )
     number = sheet['id']
     async with _lock(guild_id, number):
@@ -265,7 +265,7 @@ async def open_ranked_payout(interaction, store, bank, week):
                 message_id, message = await _publish_part(interaction, store, channel, sheet, 0, payload)
             except _DISCORD_POST_ERRORS as error:
                 raise UserError(f'Черновик #{number} сохранён. Discord не подтвердил публикацию. '
-                                'Повторите команду с теми же неделей и банком в этом канале.') from error
+                                'Повторите команду с теми же параметрами в этом канале.') from error
             sheet = await database_call(store, 'bind_payout_draft', guild_id, number, channel_id, message_id)
         link = f'https://discord.com/channels/{guild_id}/{channel_id}/{sheet["draft_message_id"]}'
         try:
@@ -382,6 +382,23 @@ async def ranked_admin_view(interaction, store, sheet):
     return view.payload()
 
 
+class PayoutBankModal(discord.ui.Modal):
+    def __init__(self, view):
+        super().__init__(title='Изменить банк', timeout=300)
+        self.view = view
+        self.bank = discord.ui.TextInput(default=str(view.sheet['bank']), max_length=10)
+        self.add_item(discord.ui.Label(text='Общий банк премии в долларах', component=self.bank))
+
+    async def on_submit(self, interaction):
+        value = self.bank.value.strip()
+        if not value.isascii() or not value.isdecimal() or len(value) > 10:
+            raise UserError('Введите банк целым числом от 1 до 1 000 000 000 долларов.')
+        await self.view._change_bank(interaction, int(value))
+
+    async def on_error(self, interaction, error):
+        await send_error(interaction, error)
+
+
 class PayoutAdminView(discord.ui.View):
     @classmethod
     async def create(cls, store, interaction, sheet, *, page=1, labels=None, **kwargs):
@@ -450,6 +467,8 @@ class PayoutAdminView(discord.ui.View):
                 sent = self.notices.get(row['user_id'], {}).get('message_id')
                 self._button('Показать уведомление' if sent else 'Уведомить о выплате', self.notify_player,
                              row=2, style=discord.ButtonStyle.primary)
+        if sheet['state'] == 'prepared':
+            self._button('Изменить банк', self.open_bank_modal, row=3)
         if sheet['draft_channel_id'] and sheet['draft_message_id']:
             url = f'https://discord.com/channels/{self.guild_id}/{sheet["draft_channel_id"]}/{sheet["draft_message_id"]}'
             self.add_item(discord.ui.Button(label='Открыть карточку ведомости', url=url, row=3))
@@ -460,13 +479,23 @@ class PayoutAdminView(discord.ui.View):
         self.add_item(button)
 
     def payload(self, note=None):
-        lines = [_summary(self.sheet), '']
+        lines = [_summary(self.sheet)]
+        criteria = [
+            f'от {self.sheet[key]:,} {unit}'
+            for key, unit in (('rank6_min_mp', 'МП'), ('rank6_min_points', 'баллов'))
+            if self.sheet.get(key) is not None
+        ]
+        if criteria:
+            lines.append(f'Для 6-го ранга при создании — {" и ".join(criteria)}.')
+        lines.append('')
         if note:
             lines.extend((note, ''))
         for row in self.rows:
             prefix = '→ ' if row['user_id'] == self.selected else ''
             amount = f' · {_money(row["amount"])}' if row['amount'] is not None else ''
-            lines.append(f'{prefix}<@{row["user_id"]}> · {row["points"]:,} баллов{amount} · '
+            count = row.get('mp_count')
+            participation = f'{count:,} МП' if count is not None else 'МП —'
+            lines.append(f'{prefix}<@{row["user_id"]}> · {row["points"]:,} баллов · {participation}{amount} · '
                          f'{_row_status(self.sheet, row, self.notices)}')
         if not self.rows:
             lines.append('В ведомости нет игроков.')
@@ -507,6 +536,32 @@ class PayoutAdminView(discord.ui.View):
         await interaction.response.defer()
         await self._replace(interaction, page=self.page + 1)
 
+    async def open_bank_modal(self, interaction):
+        await self.interaction_check(interaction)
+        await interaction.response.send_modal(PayoutBankModal(self))
+
+    async def _refresh_public_card(self, interaction, sheet):
+        if sheet['draft_message_id']:
+            try:
+                await _edit_public_card(interaction, sheet, self.public_page)
+            except _DISCORD_POST_ERRORS:
+                return False
+        return True
+
+    async def _change_bank(self, interaction, bank):
+        await interaction.response.defer()
+        guild_id, number = str(self.guild_id), self.sheet['id']
+        async with _lock(guild_id, number):
+            await self.interaction_check(interaction)
+            sheet = await database_call(
+                self.store, 'change_ranked_payout_bank', guild_id, str(interaction.user.id), number,
+                self.sheet['revision'], bank,
+            )
+            note = 'Банк ведомости сохранён.'
+            if not await self._refresh_public_card(interaction, sheet):
+                note += ' Карточку Discord не удалось обновить.'
+        await self._replace(interaction, sheet=sheet, selected=self.selected, note=note)
+
     async def _edit_player(self, interaction, action):
         await interaction.response.defer()
         guild_id = str(self.guild_id)
@@ -517,11 +572,8 @@ class PayoutAdminView(discord.ui.View):
                 self.sheet['revision'], self.selected, action,
             )
             note = None
-            if sheet['draft_message_id']:
-                try:
-                    await _edit_public_card(interaction, sheet, self.public_page)
-                except _DISCORD_POST_ERRORS:
-                    note = 'Данные сохранены. Карточку Discord не удалось обновить.'
+            if not await self._refresh_public_card(interaction, sheet):
+                note = 'Данные сохранены. Карточку Discord не удалось обновить.'
         await self._replace(interaction, sheet=sheet, selected=self.selected, note=note)
 
     async def assign_fifth(self, interaction):

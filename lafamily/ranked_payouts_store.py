@@ -3,7 +3,8 @@
 import json
 
 from lafamily.errors import UserError
-from lafamily.modules.events.payout_calculation import RANKS, validate_payout_bank
+from lafamily.modules.events.models import DIRECT_REPORT_REQUEST_PREFIX
+from lafamily.modules.events.payout_calculation import MAX_RANK_THRESHOLD, RANKS, validate_payout_bank
 from lafamily.modules.events.time import timestamp
 
 
@@ -15,6 +16,9 @@ class RankedPayoutStore:
                 "revision": "INTEGER NOT NULL DEFAULT 0",
                 "draft_channel_id": "TEXT",
                 "draft_message_id": "TEXT",
+                "rank6_min_mp": "INTEGER",
+                "rank6_min_points": "INTEGER",
+                "creation_bank": "INTEGER",
             }
             existing = {row["name"] for row in self.db.execute("PRAGMA table_info(payout_sheets)")}
             for name, definition in columns.items():
@@ -48,6 +52,43 @@ class RankedPayoutStore:
                     PRIMARY KEY (guild_id, sheet_id, user_id)
                 )
             """)
+
+            self._backfill_draft_mp_counts()
+
+    def _payout_mp_counts(self, guild_id, period):
+        return {
+            row["user_id"]: row["mp_count"]
+            for row in self.db.execute("""
+                SELECT m.user_id, COUNT(*) AS mp_count
+                FROM reports r JOIN report_members m ON m.report_id=r.id
+                WHERE r.guild_id=:guild_id AND r.cancelled_at IS NULL
+                    AND r.occurred_at>=:start AND r.occurred_at<:end
+                    AND substr(r.request_id, 1, length(:prefix))=:prefix
+                GROUP BY m.user_id
+            """, {"guild_id": guild_id, "start": period[0], "end": period[1],
+                  "prefix": DIRECT_REPORT_REQUEST_PREFIX})
+        }
+
+    def _backfill_draft_mp_counts(self):
+        drafts = self.db.execute("""
+            SELECT guild_id, id, start_at, end_at, rows_json FROM payout_sheets
+            WHERE ranked=1 AND state='prepared' AND EXISTS (
+                SELECT 1 FROM json_each(rows_json) WHERE json_extract(value, '$.mp_count') IS NULL
+            )
+        """).fetchall()
+        counts_by_period = {}
+        for draft in drafts:
+            period = (draft["start_at"], draft["end_at"])
+            key = (draft["guild_id"], *period)
+            if key not in counts_by_period:
+                counts_by_period[key] = self._payout_mp_counts(draft["guild_id"], period)
+            counts = counts_by_period[key]
+            rows = json.loads(draft["rows_json"])
+            for row in rows:
+                if row.get("mp_count") is None:
+                    row["mp_count"] = counts.get(row["user_id"], 0)
+            self.db.execute("UPDATE payout_sheets SET rows_json=? WHERE guild_id=? AND id=?",
+                            (json.dumps(rows), draft["guild_id"], draft["id"]))
 
     def _queue_payout_rank_sync(self, sheet):
         """Вызывается в транзакции первого перехода ведомости в статус «Выплачена»."""
@@ -109,40 +150,61 @@ class RankedPayoutStore:
                 break
         return ranks
 
-    def create_ranked_payout(self, guild_id, actor_id, request_id, period, bank, channel_id):
+    def create_ranked_payout(self, guild_id, actor_id, request_id, period, bank, channel_id,
+                             *, rank6_min_mp=None, rank6_min_points=None):
         validate_payout_bank(bank)
+        for threshold in (rank6_min_mp, rank6_min_points):
+            if threshold is not None and (type(threshold) is not int or not 0 <= threshold <= MAX_RANK_THRESHOLD):
+                raise UserError("Порог 6-го ранга: целое число от 0 до 1 000 000 000.")
         with self.transaction():
             existing = self.db.execute("""
-                SELECT id, ranked, draft_channel_id FROM payout_sheets WHERE guild_id=? AND request_id=?
+                SELECT id, ranked, draft_channel_id, rank6_min_mp, rank6_min_points
+                FROM payout_sheets WHERE guild_id=? AND request_id=?
             """, (guild_id, request_id)).fetchone()
             if existing:
-                if not existing["ranked"] or existing["draft_channel_id"] != channel_id:
+                if (not existing["ranked"] or existing["draft_channel_id"] != channel_id
+                        or (existing["rank6_min_mp"], existing["rank6_min_points"]) != (rank6_min_mp, rank6_min_points)):
                     raise UserError("Этот запрос уже использован для другой ведомости.")
                 return self.payout_sheet(guild_id, existing["id"])
             self.ensure_channel_separation(guild_id, channel_id)
             pending = self.db.execute("""
                 SELECT id FROM payout_sheets WHERE guild_id=? AND actor_id=? AND start_at=? AND end_at=?
-                    AND bank=? AND draft_channel_id=? AND ranked=1 AND state='prepared' AND draft_message_id IS NULL
+                    AND COALESCE(creation_bank, bank)=? AND draft_channel_id=?
+                    AND ranked=1 AND state='prepared' AND draft_message_id IS NULL
+                    AND rank6_min_mp IS ? AND rank6_min_points IS ?
                 ORDER BY id DESC LIMIT 1
-            """, (guild_id, actor_id, *period, bank, channel_id)).fetchone()
+            """, (guild_id, actor_id, *period, bank, channel_id, rank6_min_mp, rank6_min_points)).fetchone()
             if pending:
                 return self.payout_sheet(guild_id, pending["id"])
             participants = [row for row in self.statistics(guild_id, period, limit=-1) if row["points"] > 0]
             if not participants:
                 raise UserError("За выбранную неделю нет положительных баллов.")
-            ranks = self._previous_payout_ranks(guild_id, period[0], (row["user_id"] for row in participants))
+            counts = self._payout_mp_counts(guild_id, period)
+            if rank6_min_mp is None and rank6_min_points is None:
+                ranks = self._previous_payout_ranks(guild_id, period[0], (row["user_id"] for row in participants))
+            else:
+                minimum_mp, minimum_points = rank6_min_mp or 0, rank6_min_points or 0
+                ranks = {
+                    row["user_id"]: 6 if counts.get(row["user_id"], 0) >= minimum_mp
+                                    and row["points"] >= minimum_points else 5
+                    for row in participants
+                }
             rows = [
-                dict(user_id=row["user_id"], points=row["points"], rank=ranks.get(row["user_id"]),
-                     excluded=False, amount=None)
+                dict(user_id=row["user_id"], points=row["points"], mp_count=counts.get(row["user_id"], 0),
+                     rank=ranks.get(row["user_id"]), excluded=False, amount=None)
                 for row in participants
             ]
             number = self.db.execute("""
                 INSERT INTO payout_sheets
                     (guild_id, actor_id, request_id, start_at, end_at, bank, rows_json, created_at,
-                     ranked, draft_channel_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-            """, (guild_id, actor_id, request_id, *period, bank, json.dumps(rows), timestamp(), channel_id)).lastrowid
-            self.audit(guild_id, actor_id, "payout.prepared", {"id": number, "bank": bank, "ranked": True})
+                     ranked, draft_channel_id, rank6_min_mp, rank6_min_points, creation_bank)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+            """, (guild_id, actor_id, request_id, *period, bank, json.dumps(rows), timestamp(),
+                  channel_id, rank6_min_mp, rank6_min_points, bank)).lastrowid
+            self.audit(guild_id, actor_id, "payout.prepared", {
+                "id": number, "bank": bank, "ranked": True,
+                "rank6_min_mp": rank6_min_mp, "rank6_min_points": rank6_min_points,
+            })
             return self.payout_sheet(guild_id, number)
 
     def bind_payout_draft(self, guild_id, number, channel_id, message_id):
@@ -222,6 +284,24 @@ class RankedPayoutStore:
             )
             self.audit(guild_id, actor_id, "payout.draft_edited",
                        {"id": number, "user_id": user_id, "action": action})
+            return self.payout_sheet(guild_id, number)
+
+    def change_ranked_payout_bank(self, guild_id, actor_id, number, revision, bank):
+        validate_payout_bank(bank)
+        with self.transaction():
+            sheet = self.payout_sheet(guild_id, number)
+            if not sheet["ranked"] or sheet["state"] != "prepared":
+                raise UserError("Банк можно изменить только в черновике ведомости.")
+            self._check_payout_revision(sheet, revision)
+            if sheet["bank"] == bank:
+                return sheet
+            self.db.execute(
+                """UPDATE payout_sheets SET creation_bank=COALESCE(creation_bank, bank),
+                   bank=?, revision=revision+1 WHERE guild_id=? AND id=?""",
+                (bank, guild_id, number),
+            )
+            self.audit(guild_id, actor_id, "payout.bank_changed",
+                       {"id": number, "old_bank": sheet["bank"], "new_bank": bank})
             return self.payout_sheet(guild_id, number)
 
     @staticmethod

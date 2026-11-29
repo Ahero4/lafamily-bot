@@ -4,7 +4,9 @@ import json
 import re
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
+from time import time
 from uuid import uuid4
 
 from lafamily.errors import UserError
@@ -85,6 +87,13 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
                 id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL, name TEXT NOT NULL,
                 points INTEGER NOT NULL CHECK(points BETWEEN 0 AND 1000000),
                 active INTEGER NOT NULL DEFAULT 1, UNIQUE(guild_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS report_drafts (
+                request_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, organizer_id TEXT NOT NULL,
+                card_channel_id TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE, expires_at REAL NOT NULL,
+                draft_json TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
+                pending_json TEXT NOT NULL DEFAULT '[]', needs_refresh INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(guild_id, organizer_id)
             );
             CREATE TABLE IF NOT EXISTS reports (
                 id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE,
@@ -274,12 +283,65 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
                 raise UserError("Активный вид МП не найден.")
             self.audit(guild_id, actor_id, "type.disabled", {"id": type_id})
 
-    def create_report(self, draft: Draft) -> dict:
+    def begin_report_draft(self, draft: Draft, card_channel_id: str, message_id: str, expires_at: float,
+                           *, needs_refresh: bool = False):
+        self.db.execute("""INSERT INTO report_drafts
+            (request_id, guild_id, organizer_id, card_channel_id, message_id, expires_at, draft_json, needs_refresh)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, organizer_id) DO UPDATE SET
+                request_id=excluded.request_id, card_channel_id=excluded.card_channel_id,
+                message_id=excluded.message_id, expires_at=excluded.expires_at, draft_json=excluded.draft_json,
+                page=0, revision=0, pending_json='[]', needs_refresh=excluded.needs_refresh""",
+            (draft.request_id, draft.guild_id, draft.organizer_id, card_channel_id, message_id,
+             expires_at, json.dumps(asdict(draft), ensure_ascii=False), needs_refresh))
+
+    def update_report_draft(self, draft: Draft, page: int, revision: int, pending: list[str], needs_refresh: bool):
+        result = self.db.execute("""UPDATE report_drafts
+            SET draft_json=?, page=?, revision=?, pending_json=?, needs_refresh=?
+            WHERE guild_id=? AND request_id=?""",
+            (json.dumps(asdict(draft), ensure_ascii=False), page, revision, json.dumps(pending),
+             needs_refresh, draft.guild_id, draft.request_id))
+        if not result.rowcount:
+            raise UserError("Черновик уже закрыт или заменён новым.")
+
+    def delete_report_draft(self, guild_id: str, request_id: str) -> bool:
+        result = self.db.execute('DELETE FROM report_drafts WHERE guild_id=? AND request_id=?', (guild_id, request_id))
+        return bool(result.rowcount)
+
+    def clear_report_drafts(self, guild_id: str):
+        self.db.execute('DELETE FROM report_drafts WHERE guild_id=?', (guild_id,))
+
+    def open_report_drafts(self, guild_id: str) -> list[dict]:
+        with self.transaction():
+            self.db.execute("""DELETE FROM report_drafts WHERE guild_id=? AND
+                (expires_at<=? OR request_id IN (SELECT request_id FROM reports WHERE guild_id=?))""",
+                (guild_id, time(), guild_id))
+            rows = self.db.execute("""SELECT card_channel_id, message_id, expires_at, draft_json, page,
+                revision, pending_json, needs_refresh FROM report_drafts WHERE guild_id=?""", (guild_id,))
+            drafts = []
+            for row in rows:
+                entry = dict(row)
+                entry['draft'] = Draft(**json.loads(entry.pop('draft_json')))
+                entry['pending'] = json.loads(entry.pop('pending_json'))
+                entry['needs_refresh'] = bool(entry['needs_refresh'])
+                drafts.append(entry)
+            return drafts
+
+    def report_number_by_request(self, guild_id: str, request_id: str) -> int | None:
+        row = self.db.execute('SELECT id FROM reports WHERE guild_id=? AND request_id=?',
+                              (guild_id, request_id)).fetchone()
+        return row['id'] if row else None
+
+    def create_report(self, draft: Draft, *, require_open_draft: bool = False) -> dict:
         with self.transaction():
             # Ключ черновика защищает от повторного начисления при повторном подтверждении.
-            existing = self.db.execute("SELECT id FROM reports WHERE request_id=? AND guild_id=?", (draft.request_id, draft.guild_id)).fetchone()
-            if existing:
-                return self.report(draft.guild_id, existing["id"])
+            existing = self.report_number_by_request(draft.guild_id, draft.request_id)
+            if existing is not None:
+                return self.report(draft.guild_id, existing)
+            if require_open_draft and not self.db.execute("""SELECT 1 FROM report_drafts
+                    WHERE guild_id=? AND request_id=? AND expires_at>?""",
+                    (draft.guild_id, draft.request_id, time())).fetchone():
+                raise UserError("Черновик истёк, закрыт или заменён новым.")
             # Настройки могли измениться во время сетевой проверки состава.
             # Повторная проверка и запись выполняются в одной транзакции.
             self.ensure_channel_separation(draft.guild_id, draft.channel_id)
@@ -314,6 +376,8 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
                             (draft.outcome, draft.win_bonus, draft.mvp_id, draft.mvp_bonus if draft.mvp_id else 0, report_id))
             self.db.executemany("INSERT INTO report_members VALUES (?, ?)", [(report_id, member) for member in members])
             self.audit(draft.guild_id, draft.organizer_id, "report.created", {"id": report_id, "members": members})
+            if require_open_draft:
+                self.delete_report_draft(draft.guild_id, draft.request_id)
             return self.report(draft.guild_id, report_id)
 
     def report(self, guild_id: str, report_id: int) -> dict:

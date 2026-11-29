@@ -17,6 +17,7 @@ from lafamily.async_database import database_call
 from lafamily.info import send_info, send_farm_info, send_admin_info, send_command_list
 from lafamily.command_groups import command_group
 from lafamily.modules.events.models import Draft, new_direct_report_request_id
+from lafamily.modules.events.payout_calculation import MAX_RANK_THRESHOLD
 from lafamily.modules.events.ranked_payouts import open_ranked_payout
 from lafamily.modules.events.ranking import RANKING_PAGE_SIZE, RankingView
 from lafamily.modules.events.service import EventService
@@ -89,10 +90,7 @@ class EventCommands(app_commands.Group):
             draft.members = list(dict.fromkeys(str(member.id) for member in voice.members if not member.bot))
             if len(draft.members) > 100:
                 raise UserError("В голосовом канале больше 100 участников. Выберите состав вручную.")
-        view = await self.service.new_view_async(draft)
-        view.bind(interaction)
-        message = await interaction.edit_original_response(**view.payload())
-        view.message = interaction.channel.get_partial_message(message.id)
+        await self.service.publish_draft(interaction, draft)
 
     @create_report.autocomplete("kind")
     async def report_autocomplete(self, interaction: discord.Interaction, current: str):
@@ -313,13 +311,19 @@ class EventCommands(app_commands.Group):
 
     @app_commands.command(name="премии", description="Открыть ведомость премий за неделю по рангам", extras={"access": "admin"})
     @app_commands.default_permissions(administrator=True)
-    @app_commands.rename(bank="банк-денег", week="неделя")
+    @app_commands.rename(bank="банк-денег", week="неделя",
+                         rank6_min_mp="мп-для-6-ранга", rank6_min_points="баллы-для-6-ранга")
     @app_commands.describe(bank="Банк премий в целых долларах",
-                           week="Текущая или прошлая неделя по Москве; по умолчанию прошлая")
+                           week="Текущая или прошлая неделя по Москве; по умолчанию прошлая",
+                           rank6_min_mp="Минимум сыгранных МП для 6-го ранга",
+                           rank6_min_points="Минимум баллов для 6-го ранга")
     @app_commands.choices(week=WEEKS)
     async def payout(self, interaction: discord.Interaction,
-                     bank: app_commands.Range[int, 1, 1000000000], week: int = -1):
-        await open_ranked_payout(interaction, self.service.store, bank, week)
+                     bank: app_commands.Range[int, 1, 1000000000], week: int = -1,
+                     rank6_min_mp: app_commands.Range[int, 0, MAX_RANK_THRESHOLD] | None = None,
+                     rank6_min_points: app_commands.Range[int, 0, MAX_RANK_THRESHOLD] | None = None):
+        await open_ranked_payout(interaction, self.service.store, bank, week,
+                                 rank6_min_mp=rank6_min_mp, rank6_min_points=rank6_min_points)
 
     @app_commands.command(name="отменить", description="Отменить отчёт и убрать начисление", extras={"access": "manager"})
     @app_commands.rename(number="номер", reason="причина")

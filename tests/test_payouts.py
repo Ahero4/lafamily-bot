@@ -37,11 +37,16 @@ class AllocationTests(unittest.TestCase):
 
 
 class PayoutCommandTests(unittest.IsolatedAsyncioTestCase):
-    async def test_slash_reuses_ranked_flow_and_passes_week(self):
+    async def test_slash_reuses_ranked_flow_and_passes_week_and_thresholds(self):
         store = Store(':memory:')
         self.addCleanup(store.close)
         group = EventCommands(SimpleNamespace(store=store))
         interaction = object()
-        with patch('lafamily.modules.events.commands.open_ranked_payout', new_callable=AsyncMock) as open_payout:
-            await group.payout.callback(group, interaction, 100, -1)
-        open_payout.assert_awaited_once_with(interaction, store, 100, -1)
+        for week, supplied, expected in (
+            (-1, {}, {"rank6_min_mp": None, "rank6_min_points": None}),
+            (0, {"rank6_min_mp": 16, "rank6_min_points": 250}, {"rank6_min_mp": 16, "rank6_min_points": 250}),
+        ):
+            with self.subTest(week=week):
+                with patch("lafamily.modules.events.commands.open_ranked_payout", new_callable=AsyncMock) as open_payout:
+                    await group.payout.callback(group, interaction, 100, week, **supplied)
+                open_payout.assert_awaited_once_with(interaction, store, 100, week, **expected)

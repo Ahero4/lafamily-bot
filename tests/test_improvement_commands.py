@@ -127,7 +127,9 @@ class ImprovementCommandTests(unittest.IsolatedAsyncioTestCase):
             request.guild.fetch_channel = AsyncMock(return_value=channel)
             request.guild.fetch_member = AsyncMock(return_value=SimpleNamespace(bot=False))
             request.permissions = discord.Permissions(administrator=True)
-            request.edit_original_response.return_value = SimpleNamespace(id=600)
+            message = SimpleNamespace(id=600)
+            request.original_response = AsyncMock(return_value=message)
+            request.edit_original_response.return_value = message
             return request
 
         direct = organizer()
@@ -221,9 +223,10 @@ class ImprovementCommandTests(unittest.IsolatedAsyncioTestCase):
         interaction = self.interaction()
         interaction.permissions = discord.Permissions(administrator=True)
         interaction.channel_id = int(C)
-        message = SimpleNamespace(edit=AsyncMock())
+        message = SimpleNamespace(id=777, edit=AsyncMock())
         interaction.channel = SimpleNamespace(get_partial_message=MagicMock(return_value=message))
-        interaction.edit_original_response.return_value = SimpleNamespace(id=777)
+        interaction.original_response = AsyncMock(return_value=message)
+        interaction.edit_original_response.return_value = message
         source = SimpleNamespace(permissions_for=lambda member: SimpleNamespace(view_channel=True))
         interaction.guild.fetch_channel = AsyncMock(return_value=source)
         return interaction, event, kind, message

@@ -351,14 +351,17 @@ class FamilyMenuTests(unittest.IsolatedAsyncioTestCase):
         modal = self.request.response.send_modal.await_args.args[0]
         modal.children[0].component._value = '10000'
         modal.children[1].component._values = ['0']
+        modal.children[2].component._value = '0'
+        modal.children[3].component._value = '20'
         await modal.on_submit(self.request)
         channel.send.assert_awaited_once()
         self.assertIn('Ведомость #1', channel.send.await_args.kwargs['content'])
         self.assertEqual(len(public.edit.await_args.kwargs['embeds']), 2)
         sheet = self.bot.store.payout_sheet('2', 1)
         self.assertEqual((sheet['state'], sheet['bank'], sheet['draft_message_id']), ('prepared', 10000, '56'))
-        self.bot.store.edit_ranked_payout('2', str(self.request.user.id), 1, sheet['revision'],
-                                         str(self.request.user.id), '6')
+        self.assertEqual((sheet['rank6_min_mp'], sheet['rank6_min_points']), (0, 20))
+        player, = sheet['rows']
+        self.assertEqual((player['mp_count'], player['points'], player['rank']), (0, 20, 6))
 
         await self.click(payouts, 'Статус ведомости')
         modal = self.request.response.send_modal.await_args.args[0]
@@ -398,8 +401,10 @@ class FamilyMenuTests(unittest.IsolatedAsyncioTestCase):
         submit = SimpleNamespace(**vars(self.request))
         submit.type = discord.InteractionType.modal_submit
         submit.response = SimpleNamespace(defer=AsyncMock())
-        submit.edit_original_response = AsyncMock(return_value=SimpleNamespace(id=55))
-        submit.channel = SimpleNamespace(get_partial_message=Mock())
+        message = SimpleNamespace(id=55)
+        submit.original_response = AsyncMock(return_value=message)
+        submit.edit_original_response = AsyncMock(return_value=message)
+        submit.channel = SimpleNamespace(get_partial_message=Mock(return_value=message))
         selected = Mock(spec=discord.app_commands.AppCommandChannel)
         selected.id = 95
         modal.fields['voice'].component._values = [selected]

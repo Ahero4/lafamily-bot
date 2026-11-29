@@ -4,6 +4,7 @@ import re
 import discord
 
 from lafamily.errors import UserError
+from lafamily.modules.events.payout_calculation import MAX_RANK_THRESHOLD
 from lafamily.responses import send_error
 
 
@@ -25,10 +26,11 @@ class MenuModal(discord.ui.Modal):
         await send_error(interaction, error)
 
 
-def positive_number(value: str, label: str, maximum: int) -> int:
+def whole_number(value: str, label: str, maximum: int, *, minimum: int = 1) -> int:
     value = value.strip()
-    if not value.isascii() or not value.isdigit() or len(value) > len(str(maximum)) or not 1 <= int(value) <= maximum:
-        raise UserError(f'{label}: укажите целое число от 1 до {maximum}.')
+    if (not value.isascii() or not value.isdigit() or len(value) > len(str(maximum))
+            or not minimum <= int(value) <= maximum):
+        raise UserError(f'{label}: укажите целое число от {minimum} до {maximum}.')
     return int(value)
 
 
@@ -62,15 +64,24 @@ async def open_bank_form(menu, interaction):
         discord.SelectOption(label='Прошлая неделя', value='-1', default=True),
         discord.SelectOption(label='Текущая неделя', value='0'),
     ])
+    thresholds = (
+        ('rank6_min_mp', 'МП для 6-го (от)', discord.ui.TextInput(required=False, max_length=10)),
+        ('rank6_min_points', 'Баллы для 6-го (от)', discord.ui.TextInput(required=False, max_length=10)),
+    )
     command = 'баллы ведомости создать'
 
     async def submit(current):
-        amount = positive_number(bank.value, 'Банк премии', 1_000_000_000)
+        amount = whole_number(bank.value, 'Банк премии', 1_000_000_000)
         period = int(selected_value(week, {'-1', '0'}))
-        await menu.invoke(current, command, bank=amount, week=period)
+        limits = {
+            key: whole_number(field.value, label, MAX_RANK_THRESHOLD, minimum=0)
+            for key, label, field in thresholds if field.value.strip()
+        }
+        await menu.invoke(current, command, bank=amount, week=period, **limits)
 
-    await interaction.response.send_modal(MenuModal(menu, interaction, 'Черновик премий',
-        (('Банк премии', bank), ('Неделя', week)), submit, admin=True))
+    fields = [('Банк премии', bank), ('Неделя', week)]
+    fields.extend((label, field) for _, label, field in thresholds)
+    await interaction.response.send_modal(MenuModal(menu, interaction, 'Черновик премий', fields, submit, admin=True))
 
 
 async def open_number_form(menu, title, path, interaction, *, select_status=False, kind=None):
@@ -87,7 +98,7 @@ async def open_number_form(menu, title, path, interaction, *, select_status=Fals
         fields.append(('Новый статус', status))
 
     async def submit(current):
-        kwargs = {'number': positive_number(number.value, 'Номер записи', 2**53 - 1)}
+        kwargs = {'number': whole_number(number.value, 'Номер записи', 2**53 - 1)}
         if status is not None:
             kwargs['state'] = selected_value(status, {'approved', 'paid', 'cancelled'})
         if kind is not None:

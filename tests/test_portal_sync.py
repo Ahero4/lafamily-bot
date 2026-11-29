@@ -216,6 +216,7 @@ class PortalDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_uneditable_card_does_not_block_other_cards(self):
         sync, _, _ = self.sync_for_cards()
+        sync.client.events = SimpleNamespace(resume_publications=AsyncMock())
         self.store.portal_signup(G, self.command)
         second = self.store.create_planned_event(G, U, 'second', C, 'Second', '2099-01-01T00:00:00.000Z', 1)
         self.store.bind_planned_message(G, second['id'], '555555555555555555')
@@ -233,6 +234,7 @@ class PortalDeliveryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await sync.maintain_cards()
         self.assertEqual(self.store.portal_cards(G), [first])
+        sync.client.events.resume_publications.assert_awaited_once_with(sync.client)
 
     async def test_request_expires_while_waiting_for_draft_lock(self):
         sync, channel, _ = self.sync_for_cards()

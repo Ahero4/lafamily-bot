@@ -4,6 +4,7 @@ from lafamily.errors import UserError
 
 RANK_WEIGHTS = {6: 3, 5: 2}
 RANKS = tuple(RANK_WEIGHTS)
+MAX_RANK_THRESHOLD = 1_000_000_000
 
 
 def validate_payout_bank(bank: int) -> None:

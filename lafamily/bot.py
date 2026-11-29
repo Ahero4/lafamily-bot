@@ -25,6 +25,7 @@ from lafamily.errors import UserError
 from lafamily.database import Store
 from lafamily.modules.events.commands import install_commands
 from lafamily.modules.events.service import EventService
+from lafamily.modules.events.ui import DraftDecision
 from lafamily.modules.events.payout_notices import PayoutNoticeButton
 from lafamily.modules.events.ranked_payouts import PayoutDraftAction
 from lafamily.responses import send_error
@@ -105,12 +106,13 @@ class FamilyBot(discord.Client):
     async def setup_hook(self):
         self.add_view(MenuLauncher(self.menu))
         self.add_dynamic_items(GardenReminderButton, RaffleButton, JoinConfirmButton,
-                               PayoutDraftAction, PayoutNoticeButton)
+                               PayoutDraftAction, PayoutNoticeButton, DraftDecision)
         # Постоянные кнопки продолжают работать после перезапуска.
         self.add_view(EntryView(self.onboarding))
         self.add_view(ReviewView(self.onboarding))
         self.add_view(RecoveryView(self.onboarding))
         self.add_view(SignupView(self.store))
+        await self.events.restore(self)
         # setup_hook вызывается после авторизации, до Gateway и не повторяется при reconnect.
         # При сбое регистрации прекращаем запуск, чтобы не обслуживать устаревшую схему.
         try:
@@ -126,10 +128,15 @@ class FamilyBot(discord.Client):
                                  react_to_new_message(message, self.store, self.config.guild_id))
 
     async def on_raw_message_delete(self, payload):
-        await self.portal_sync.deleted(payload.guild_id, {payload.message_id})
+        await self.deleted_cards(payload.guild_id, {payload.message_id})
 
     async def on_raw_bulk_message_delete(self, payload):
-        await self.portal_sync.deleted(payload.guild_id, payload.message_ids)
+        await self.deleted_cards(payload.guild_id, payload.message_ids)
+
+    async def deleted_cards(self, guild_id, message_ids):
+        if not self.backups.restoring:
+            await self.events.deleted(guild_id, message_ids)
+        await self.portal_sync.deleted(guild_id, message_ids)
 
     async def on_raw_message_edit(self, payload):
         if not self.backups.restoring:
@@ -153,7 +160,6 @@ class FamilyBot(discord.Client):
                 await channel.send(content=content, allowed_mentions=discord.AllowedMentions.none())
             except Exception as error:
                 log_error('Не удалось отправить результат восстановления БД', error)
-        self.portal_sync.start()
         self.raffle_announcements.start()
         self.join_verification.start()
         self.backups.start()
@@ -161,6 +167,11 @@ class FamilyBot(discord.Client):
         self.prices.queue.start()
         self.health.start()
         self.garden.start()
+        try:
+            await self.events.resume_publications(self)
+        except Exception as error:
+            log_error("Не удалось сверить карточки черновиков при подключении", error)
+        self.portal_sync.start()
         await self.reaction_roles.upgrade_card()
         await self.menu.guide.sync()
         await self.release_updates.announce()

@@ -12,6 +12,7 @@ from lafamily.command_groups import command_group
 from lafamily.confirmations import ConfirmAction
 from lafamily.errors import UserError
 from lafamily.permissions import require_access_async
+from lafamily.modules.events.payout_calculation import MAX_RANK_THRESHOLD
 from lafamily.modules.events.payout_notices import payout_notice_destination
 from lafamily.modules.events.payout_rank_roles import complete_ranked_payout
 from lafamily.modules.events.ranked_payouts import (
@@ -155,10 +156,16 @@ def register_insights(tree, client, store, guild_id):
                                                  allowed_mentions=discord.AllowedMentions.none())
 
     @sheets.command(name='создать',description='Открыть черновик ведомости премий',extras={'access':'admin'})
-    @app_commands.rename(bank='банк',week='неделя')
+    @app_commands.rename(bank='банк', week='неделя',
+                         rank6_min_mp='мп-для-6-ранга', rank6_min_points='баллы-для-6-ранга')
+    @app_commands.describe(rank6_min_mp='Минимум сыгранных МП для 6-го ранга',
+                           rank6_min_points='Минимум баллов для 6-го ранга')
     @app_commands.choices(week=[app_commands.Choice(name='Прошлая',value=-1),app_commands.Choice(name='Текущая',value=0)])
-    async def prepare(interaction:discord.Interaction,bank:app_commands.Range[int,1,1000000000],week:int=-1):
-        await open_ranked_payout(interaction, store, bank, week)
+    async def prepare(interaction: discord.Interaction, bank: app_commands.Range[int, 1, 1000000000],
+                      week: int = -1, rank6_min_mp: app_commands.Range[int, 0, MAX_RANK_THRESHOLD] | None = None,
+                      rank6_min_points: app_commands.Range[int, 0, MAX_RANK_THRESHOLD] | None = None):
+        await open_ranked_payout(interaction, store, bank, week,
+                                 rank6_min_mp=rank6_min_mp, rank6_min_points=rank6_min_points)
 
     @sheets.command(name='канал', description='Указать ID канала уведомлений о выплате', extras={'access': 'admin'})
     @app_commands.rename(channel_id='id')

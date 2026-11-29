@@ -143,10 +143,7 @@ def register_planning(tree,client,store,guild_id):
         draft=Draft(str(interaction.guild_id),str(interaction.user.id),settings['channel_id'],item['id'],item['name'],item['points'],event['starts_at'],
             note=f'По записи #{number}. Проверьте фактическое участие.',members=list(event['going']),
             win_enabled=bool(item['win_enabled']),available_win_bonus=item['win_bonus'],available_mvp_bonus=item['mvp_bonus'])
-        view=await client.events.new_view_async(draft)
-        view.bind(interaction)
-        message = await interaction.edit_original_response(**view.payload())
-        view.message = interaction.channel.get_partial_message(message.id)
+        await client.events.publish_draft(interaction, draft)
 
     @report.autocomplete('kind')
     async def kinds(interaction,current):
