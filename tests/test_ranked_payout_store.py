@@ -124,6 +124,37 @@ class RankedPayoutStoreTests(unittest.TestCase):
         with self.assertRaises(UserError):
             self.approve(same_week)
 
+    def test_cancellation_is_revision_guarded_archived_and_allows_new_draft(self):
+        self.report()
+        original = self.draft()
+        changed = self.edit(original, FIRST, '6')
+        number = changed['id']
+        with self.assertRaises(UserError):
+            self.store.transition_payout(GUILD, ADMIN, number, 'cancelled', original['revision'])
+
+        cancelled = self.store.transition_payout(GUILD, ADMIN, number, 'cancelled', changed['revision'])
+        self.assertEqual(cancelled['state'], 'cancelled')
+        self.assertEqual(cancelled['revision'], changed['revision'] + 1)
+        self.assertEqual(cancelled['rows'], changed['rows'])
+        self.assertEqual(self.store.transition_payout(GUILD, ADMIN, number, 'cancelled', changed['revision']), cancelled)
+        count = self.store.db.execute("SELECT COUNT(*) FROM audit_log WHERE action='payout.cancelled'").fetchone()[0]
+        self.assertEqual(count, 1)
+        with self.assertRaises(UserError):
+            self.approve(cancelled)
+        with self.assertRaises(UserError):
+            self.store.claim_payout_notice(GUILD, number, FIRST, CHANNEL, None)
+
+        fresh = self.draft('another')
+        self.assertNotEqual(fresh['id'], number)
+        self.assertEqual(fresh['state'], 'prepared')
+        self.assertIsNone(fresh['rows'][0]['rank'])
+        approved = self.approve(self.edit(self.edit(fresh, FIRST, '6'), SECOND, '5'))
+        with self.assertRaisesRegex(UserError, 'только черновик'):
+            self.store.transition_payout(GUILD, ADMIN, approved['id'], 'cancelled', approved['revision'])
+        paid = self.store.transition_payout(GUILD, ADMIN, approved['id'], 'paid')
+        with self.assertRaisesRegex(UserError, 'только черновик'):
+            self.store.transition_payout(GUILD, ADMIN, paid['id'], 'cancelled', paid['revision'])
+
     def test_confirmation_survives_reopen_and_checks_all_coordinates(self):
         self.report()
         draft = self.edit(self.edit(self.draft(), FIRST, "6"), SECOND, "exclude")

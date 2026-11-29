@@ -126,7 +126,7 @@ class InsightsStore(RankedPayoutStore):
             WHERE guild_id=? ORDER BY id DESC LIMIT 15 OFFSET ?''',(guild_id,offset))]
 
     def transition_payout(self, guild_id, actor_id, number, target, revision=None):
-        previous = {'approved':'prepared','paid':'approved'}.get(target)
+        previous = {'approved': 'prepared', 'paid': 'approved', 'cancelled': 'prepared'}.get(target)
         if previous is None:
             raise UserError('Недопустимый статус ведомости.')
         with self.transaction():
@@ -134,8 +134,10 @@ class InsightsStore(RankedPayoutStore):
             if sheet['state'] == target:
                 return sheet
             if sheet['state'] != previous:
+                if target == 'cancelled':
+                    raise UserError('Отменить можно только черновик ведомости.')
                 raise UserError('Сначала подготовьте и утвердите ведомость; выплаченную менять нельзя.')
-            if sheet['ranked'] and (target == 'approved' or revision is not None):
+            if sheet['ranked'] and (target in ('approved', 'cancelled') or revision is not None):
                 self._check_payout_revision(sheet, revision)
             if target == 'approved':
                 other = self.db.execute("""
@@ -146,10 +148,14 @@ class InsightsStore(RankedPayoutStore):
                     raise UserError(f"За этот период уже утверждена ведомость #{other['id']}.")
                 if sheet['ranked']:
                     self._freeze_ranked_payout(guild_id, sheet)
-            column = 'approved_at' if target == 'approved' else 'paid_at'
+            stamp_column = {'approved': 'approved_at', 'paid': 'paid_at'}.get(target)
+            stamp = f', {stamp_column}=?' if stamp_column else ''
+            params = (target, timestamp(), guild_id, number) if stamp_column else (target, guild_id, number)
             self.db.execute(f"""
-                UPDATE payout_sheets SET state=?, {column}=?, revision=revision+ranked WHERE guild_id=? AND id=?
-            """, (target, timestamp(), guild_id, number))
+                UPDATE payout_sheets SET state=?, revision=revision+ranked{stamp} WHERE guild_id=? AND id=?
+            """, params)
+            if target == 'paid' and sheet['ranked']:
+                self._queue_payout_rank_sync(sheet)
             self.audit(guild_id,actor_id,'payout.'+target,{'id':number})
             return self.payout_sheet(guild_id,number)
 

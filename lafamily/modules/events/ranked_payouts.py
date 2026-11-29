@@ -8,6 +8,7 @@ import discord
 from aiohttp import ClientError
 
 from lafamily.async_database import database_call
+from lafamily.confirmations import ConfirmAction
 from lafamily.errors import UserError
 from lafamily.modules.events.payout_calculation import ranked_payout_preview
 from lafamily.modules.events.payout_notices import send_ranked_notice
@@ -18,7 +19,7 @@ from lafamily.responses import send_error
 
 PAGE_SIZE = 20
 RANKS = (6, 5)
-STATES = {'prepared': 'Черновик', 'approved': 'Утверждена', 'paid': 'Выплачена'}
+STATES = {'prepared': 'Черновик', 'approved': 'Утверждена', 'paid': 'Выплачена', 'cancelled': 'Отменена'}
 _draft_locks = WeakValueDictionary()
 _DISCORD_POST_ERRORS = (discord.HTTPException, discord.RateLimited, ClientError, OSError)
 
@@ -67,7 +68,7 @@ def _row_status(sheet, row, notices):
         return 'Исключён'
     if row['rank'] is None:
         return 'Ранг не назначен'
-    if sheet['state'] == 'prepared':
+    if sheet['state'] in ('prepared', 'cancelled'):
         return f'{row["rank"]}-й ранг'
     if not row['amount']:
         return 'Сумма к выдаче $0'
@@ -89,8 +90,10 @@ def _summary(sheet):
         f'**Ведомость #{sheet["id"]} · {STATES[sheet["state"]]}**',
         f'{display_date(sheet["start_at"])} — {display_date(sheet["end_at"])} МСК'
         f' · Банк **{_money(sheet["bank"])}**',
-        'Общий банк распределяется по баллам с весом ×1,5 для 6-го ранга и ×1 для 5-го.',
     ]
+    if sheet['state'] == 'cancelled':
+        return '\n'.join(lines)
+    lines.append('Общий банк распределяется по баллам с весом ×1,5 для 6-го ранга и ×1 для 5-го.')
     if sheet['state'] == 'prepared':
         unassigned = sum(not row['excluded'] and row['rank'] is None for row in sheet['rows'])
         excluded = sum(row['excluded'] for row in sheet['rows'])
@@ -118,6 +121,8 @@ def _rank_table(rank, rows, page):
 
 
 def _public_card(sheet, page=1, *, controls=True):
+    if sheet['state'] == 'cancelled':
+        return dict(content=_summary(sheet), embeds=[], view=None, allowed_mentions=discord.AllowedMentions.none())
     groups = _rank_groups(sheet)
     pages = max(_pages(rows) for rows in groups.values())
     page = max(1, min(page, pages))
@@ -131,6 +136,7 @@ def _public_card(sheet, page=1, *, controls=True):
         if prepared:
             view.add_item(PayoutDraftAction(sheet, page, 'manage'))
             view.add_item(PayoutDraftAction(sheet, page, 'approve'))
+            view.add_item(PayoutDraftAction(sheet, page, 'cancel'))
     return dict(content=_summary(sheet), embeds=[_rank_table(rank, groups[rank], page) for rank in RANKS],
                 view=view, allowed_mentions=discord.AllowedMentions.none())
 
@@ -169,6 +175,21 @@ async def refresh_payout_draft(interaction, store, sheet):
             await _edit_public_card(interaction, latest, 1)
         except _DISCORD_POST_ERRORS as error:
             raise UserError('Статус сохранён. Discord пока не обновил публичную карточку.') from error
+
+
+async def cancel_payout_draft(interaction, store, sheet, *, page=1, message=None):
+    await _require_admin(interaction, store)
+    guild_id, number = str(interaction.guild_id), sheet['id']
+    async with _lock(guild_id, number):
+        updated = await database_call(store, 'transition_payout', guild_id, str(interaction.user.id),
+                                      number, 'cancelled', revision=sheet['revision'])
+        result = f'Ведомость #{number} отменена.'
+        if updated['ranked'] and updated['draft_message_id']:
+            try:
+                await _edit_public_card(interaction, updated, page, message=message)
+            except _DISCORD_POST_ERRORS:
+                result += ' Discord пока не обновил публичную карточку.'
+        return result
 
 
 async def _defer_admin_post(interaction, store):
@@ -235,6 +256,8 @@ async def open_ranked_payout(interaction, store, bank, week):
         sheet = await database_call(store, 'payout_sheet', guild_id, number)
         message = None
         if not sheet['draft_message_id']:
+            if sheet['state'] == 'cancelled':
+                raise UserError(f'Ведомость #{number} отменена. Создайте новый черновик.')
             # Кнопки появятся после привязки сообщения в БД.
             payload = _public_card(sheet, controls=False)
             payload.pop('view')
@@ -282,13 +305,16 @@ async def publish_ranked_payout(interaction, store, number):
 
 class PayoutDraftAction(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r'laftier:(?P<number>[1-9][0-9]{0,18}):(?P<revision>[0-9]{1,19}):(?P<page>[1-9][0-9]{0,17}):(?P<action>prev|next|manage|approve)',
+    template=(r'laftier:(?P<number>[1-9][0-9]{0,18}):(?P<revision>[0-9]{1,19}):'
+              r'(?P<page>[1-9][0-9]{0,17}):(?P<action>prev|next|manage|approve|cancel)'),
 ):
-    LABELS = {'prev': 'Назад', 'next': 'Далее', 'manage': 'Управлять игроками', 'approve': 'Утвердить'}
+    LABELS = {'prev': 'Назад', 'next': 'Далее', 'manage': 'Управлять игроками', 'approve': 'Утвердить',
+              'cancel': 'Отменить ведомость'}
+    STYLES = {'approve': discord.ButtonStyle.success, 'cancel': discord.ButtonStyle.danger}
 
     def __init__(self, sheet, page, action, *, disabled=False):
         self.number, self.revision, self.page, self.action = sheet['id'], sheet['revision'], page, action
-        style = discord.ButtonStyle.success if action == 'approve' else discord.ButtonStyle.secondary
+        style = self.STYLES.get(action, discord.ButtonStyle.secondary)
         super().__init__(discord.ui.Button(
             label=self.LABELS[action], custom_id=f'laftier:{self.number}:{self.revision}:{page}:{action}',
             style=style, disabled=disabled,
@@ -298,6 +324,13 @@ class PayoutDraftAction(
     async def from_custom_id(cls, interaction, item, match):
         sheet = {'id': int(match['number']), 'revision': int(match['revision'])}
         return cls(sheet, int(match['page']), match['action'])
+
+    async def _confirm_cancel(self, interaction, store, sheet):
+        async def apply(current):
+            return await cancel_payout_draft(current, store, sheet, page=self.page, message=interaction.message)
+
+        await interaction.edit_original_response(content=f'Отменить черновик ведомости #{self.number}?',
+                                                 view=ConfirmAction(store, interaction, 'admin', apply))
 
     async def callback(self, interaction):
         store = interaction.client.store
@@ -316,13 +349,13 @@ class PayoutDraftAction(
                     delta = -1 if self.action == 'prev' else 1
                     page = self.page + delta if sheet['revision'] == self.revision else self.page
                     await interaction.edit_original_response(**_public_card(sheet, page))
-                elif sheet['state'] != 'prepared' or self.action == 'approve' and self.revision != sheet['revision']:
+                elif (sheet['state'] != 'prepared'
+                      or self.action in ('approve', 'cancel') and self.revision != sheet['revision']):
                     await _edit_public_card(interaction, sheet, self.page, message=interaction.message)
                     raise UserError('Ведомость изменилась. Проверьте актуальную карточку.')
-                elif self.action == 'manage':
-                    view = PayoutAdminView(store, interaction, sheet, public_page=self.page)
-                    await interaction.edit_original_response(**view.payload())
-                else:
+                elif self.action == 'cancel':
+                    await self._confirm_cancel(interaction, store, sheet)
+                elif self.action == 'approve':
                     await _require_admin(interaction, store)
                     updated = await database_call(
                         store, 'transition_payout', guild_id, str(interaction.user.id),
@@ -335,33 +368,67 @@ class PayoutDraftAction(
                     await interaction.edit_original_response(
                         content=f'Ведомость #{self.number} утверждена. Для уведомлений откройте «Посмотреть ведомость».',
                     )
-        except (UserError, discord.HTTPException) as error:
+            if self.action == 'manage':
+                view = await PayoutAdminView.create(store, interaction, sheet, public_page=self.page)
+                await interaction.edit_original_response(**view.payload())
+        except (UserError, *_DISCORD_POST_ERRORS) as error:
             await send_error(interaction, error)
 
 
 async def ranked_admin_view(interaction, store, sheet):
     await _require_admin(interaction, store)
     notices = await database_call(store, 'payout_notices', str(interaction.guild_id), sheet['id'])
-    return PayoutAdminView(store, interaction, sheet, notices=notices).payload()
+    view = await PayoutAdminView.create(store, interaction, sheet, notices=notices)
+    return view.payload()
 
 
 class PayoutAdminView(discord.ui.View):
-    def __init__(self, store, interaction, sheet, *, page=1, selected=None, notices=(), public_page=1):
+    @classmethod
+    async def create(cls, store, interaction, sheet, *, page=1, labels=None, **kwargs):
+        page = min(page, _pages(sheet['rows']))
+        labels = {} if labels is None else dict(labels)
+        if sheet['state'] != 'cancelled':
+            semaphore = asyncio.Semaphore(4)
+
+            async def resolve(user_id):
+                member = interaction.guild.get_member(int(user_id))
+                if member is not None:
+                    labels[user_id] = member.display_name
+                elif user_id not in labels:
+                    async with semaphore:
+                        try:
+                            member = await interaction.guild.fetch_member(int(user_id))
+                        except discord.NotFound:
+                            user = interaction.client.get_user(int(user_id))
+                            if user is None:
+                                try:
+                                    user = await interaction.client.fetch_user(int(user_id))
+                                except _DISCORD_POST_ERRORS:
+                                    return
+                            labels[user_id] = user.display_name
+                        except _DISCORD_POST_ERRORS:
+                            return
+                        else:
+                            labels[user_id] = member.display_name
+
+            await asyncio.gather(*(resolve(row['user_id']) for row in _page_rows(sheet['rows'], page)))
+        return cls(store, interaction, sheet, page=page, labels=labels, **kwargs)
+
+    def __init__(self, store, interaction, sheet, *, page, labels, selected=None, notices=(), public_page=1):
         super().__init__(timeout=600)
         self.store = store
         self.owner_id, self.guild_id = interaction.user.id, interaction.guild_id
         self.sheet, self.selected, self.public_page = sheet, selected, public_page
         self.notices = {notice['user_id']: notice for notice in notices}
-        self.page = min(page, _pages(sheet['rows']))
+        self.page, self.labels = page, labels
         self.rows = _page_rows(sheet['rows'], self.page)
-        if self.rows:
+        if self.rows and sheet['state'] != 'cancelled':
             choices = []
             for row in self.rows:
                 user_id = row['user_id']
-                member = interaction.guild.get_member(int(user_id))
-                label = f'{member.display_name[:30]} · {user_id}' if member else user_id
+                label = self.labels.get(user_id) or f'Участник · …{user_id[-6:]}'
                 choices.append(discord.SelectOption(
-                    label=label, value=user_id, description=_row_status(sheet, row, self.notices),
+                    label=label[:100], value=user_id, description=_row_status(sheet, row, self.notices),
                     default=user_id == selected,
                 ))
             select = discord.ui.Select(placeholder='Выберите игрока', options=choices, row=0)
@@ -379,7 +446,7 @@ class PayoutAdminView(discord.ui.View):
                     self._button('5-й ранг', self.assign_fifth, row=2)
                     self._button('6-й ранг', self.assign_sixth, row=2)
                     self._button('Исключить', self.exclude_player, row=2, style=discord.ButtonStyle.danger)
-            elif not row['excluded'] and row['amount']:
+            elif sheet['state'] in ('approved', 'paid') and not row['excluded'] and row['amount']:
                 sent = self.notices.get(row['user_id'], {}).get('message_id')
                 self._button('Показать уведомление' if sent else 'Уведомить о выплате', self.notify_player,
                              row=2, style=discord.ButtonStyle.primary)
@@ -419,8 +486,9 @@ class PayoutAdminView(discord.ui.View):
     async def _replace(self, interaction, *, page=None, selected=None, sheet=None, note=None):
         sheet = sheet or await database_call(self.store, 'payout_sheet', str(self.guild_id), self.sheet['id'])
         notices = await database_call(self.store, 'payout_notices', str(self.guild_id), sheet['id'])
-        view = PayoutAdminView(self.store, interaction, sheet, page=page or self.page, selected=selected,
-                               notices=notices, public_page=self.public_page)
+        view = await PayoutAdminView.create(self.store, interaction, sheet, page=page or self.page,
+                                            labels=self.labels, selected=selected, notices=notices,
+                                            public_page=self.public_page)
         await interaction.edit_original_response(**view.payload(note))
         self.stop()
 
@@ -454,7 +522,7 @@ class PayoutAdminView(discord.ui.View):
                     await _edit_public_card(interaction, sheet, self.public_page)
                 except _DISCORD_POST_ERRORS:
                     note = 'Данные сохранены. Карточку Discord не удалось обновить.'
-            await self._replace(interaction, sheet=sheet, selected=self.selected, note=note)
+        await self._replace(interaction, sheet=sheet, selected=self.selected, note=note)
 
     async def assign_fifth(self, interaction):
         await self._edit_player(interaction, '5')

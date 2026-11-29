@@ -40,6 +40,56 @@ class RankedPayoutStore:
                 )
             """)
 
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS payout_rank_sync (
+                    guild_id TEXT NOT NULL, sheet_id INTEGER NOT NULL, user_id TEXT NOT NULL,
+                    rank INTEGER NOT NULL CHECK (rank IN (5, 6)),
+                    outcome TEXT NOT NULL DEFAULT 'pending' CHECK (outcome IN ('pending', 'applied', 'skipped')),
+                    PRIMARY KEY (guild_id, sheet_id, user_id)
+                )
+            """)
+
+    def _queue_payout_rank_sync(self, sheet):
+        """Вызывается в транзакции первого перехода ведомости в статус «Выплачена»."""
+        self.db.executemany("""
+            INSERT INTO payout_rank_sync (guild_id, sheet_id, user_id, rank)
+            VALUES (?, ?, ?, ?)
+        """, [
+            (sheet['guild_id'], sheet['id'], row['user_id'], row['rank'])
+            for row in sheet['rows'] if not row['excluded'] and row['rank'] in RANKS
+        ])
+
+    def pending_payout_rank_sync(self, guild_id, number):
+        with self.transaction():
+            sheet = self.payout_sheet(guild_id, number)
+            if not sheet['ranked'] or sheet['state'] != 'paid':
+                return []
+            # Более поздняя выплаченная неделя определяет ранг даже до первой попытки назначить роль.
+            self.db.execute("""
+                UPDATE payout_rank_sync AS job SET outcome='skipped'
+                WHERE guild_id=? AND sheet_id=? AND outcome='pending' AND EXISTS (
+                    SELECT 1 FROM payout_sheets AS newer, json_each(newer.rows_json) AS member
+                    WHERE newer.guild_id=job.guild_id AND newer.ranked=1 AND newer.state='paid'
+                        AND (newer.start_at>? OR (newer.start_at=? AND newer.id>job.sheet_id))
+                        AND json_extract(member.value, '$.user_id')=job.user_id
+                        AND json_extract(member.value, '$.excluded')=0
+                        AND json_extract(member.value, '$.rank') IN (5, 6)
+                )
+            """, (guild_id, number, sheet['start_at'], sheet['start_at']))
+            return [dict(row) for row in self.db.execute("""
+                SELECT user_id, rank FROM payout_rank_sync
+                WHERE guild_id=? AND sheet_id=? AND outcome='pending'
+                ORDER BY user_id
+            """, (guild_id, number))]
+
+    def finish_payout_rank_sync(self, guild_id, number, user_id, outcome):
+        if outcome not in ('applied', 'skipped'):
+            raise ValueError('Недопустимый результат назначения ранга.')
+        return bool(self.db.execute("""
+            UPDATE payout_rank_sync SET outcome=?
+            WHERE guild_id=? AND sheet_id=? AND user_id=? AND outcome='pending'
+        """, (outcome, guild_id, number, user_id)).rowcount)
+
     def _previous_payout_ranks(self, guild_id, before, user_ids):
         missing = set(user_ids)
         ranks = {}

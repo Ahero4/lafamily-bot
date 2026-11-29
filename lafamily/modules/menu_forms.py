@@ -82,13 +82,14 @@ async def open_number_form(menu, title, path, interaction, *, select_status=Fals
         status = discord.ui.Select(options=[
             discord.SelectOption(label='Утверждена', value='approved'),
             discord.SelectOption(label='Выплачена', value='paid'),
+              discord.SelectOption(label='Отменена', value='cancelled'),
         ])
         fields.append(('Новый статус', status))
 
     async def submit(current):
         kwargs = {'number': positive_number(number.value, 'Номер записи', 2**53 - 1)}
         if status is not None:
-            kwargs['state'] = selected_value(status, {'approved', 'paid'})
+            kwargs['state'] = selected_value(status, {'approved', 'paid', 'cancelled'})
         if kind is not None:
             kwargs['kind'] = kind
         await menu.invoke(current, path, **kwargs)

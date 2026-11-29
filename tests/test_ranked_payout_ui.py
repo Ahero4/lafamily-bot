@@ -46,6 +46,7 @@ class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
         self.guild = SimpleNamespace(
             me=object(),
             get_member=Mock(return_value=None),
+            fetch_member=AsyncMock(side_effect=OSError('member details unavailable')),
             get_channel_or_thread=Mock(return_value=SimpleNamespace(get_partial_message=lambda number: self.message)),
         )
         self.client = SimpleNamespace(config=SimpleNamespace(guild_id=GUILD_ID),
@@ -131,6 +132,48 @@ class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['amount'] for row in approved['rows']], [60, 40])
         self.assertIsNone(self.message.edit.call_args.kwargs['view'])
 
+    async def test_cancel_requires_private_confirmation_and_removes_public_actions(self):
+        sheet = self.prepared()
+        action = PayoutDraftAction(sheet, 1, 'cancel')
+        self.assertEqual(action.item.style, discord.ButtonStyle.danger)
+        for admin, message in ((False, self.message), (True, SimpleNamespace(id=MESSAGE_ID + 1))):
+            interaction = self.interaction(admin=admin, message=message)
+            await action.callback(interaction)
+            interaction.response.send_message.assert_awaited_once()
+        interaction = self.interaction(message=self.message)
+        recovered = await PayoutDraftAction.from_custom_id(
+            interaction, action.item, action.template.fullmatch(action.custom_id),
+        )
+        await recovered.callback(interaction)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        self.assertEqual(self.store.payout_sheet(str(GUILD_ID), sheet['id'])['state'], 'prepared')
+        confirmation = interaction.edit_original_response.call_args.kwargs['view']
+        with self.assertRaises(UserError):
+            await confirmation.confirm.callback(self.interaction(admin=False))
+        await confirmation.confirm.callback(self.interaction())
+        cancelled = self.store.payout_sheet(str(GUILD_ID), sheet['id'])
+        self.assertEqual(cancelled['state'], 'cancelled')
+        public = self.message.edit.await_args.kwargs
+        self.assertIn('Отменена', public['content'])
+        self.assertEqual(public['embeds'], [])
+        self.assertIsNone(public['view'])
+        archived = await ranked_admin_view(self.interaction(), self.store, cancelled)
+        self.assertIn('Отменена', archived['embeds'][0].description)
+        self.assertNotIn('Сумма к выдаче', archived['embeds'][0].description)
+        self.guild.fetch_member.assert_not_awaited()
+
+    async def test_stale_cancel_confirmation_preserves_changed_draft(self):
+        sheet = self.prepared()
+        interaction = self.interaction(message=self.message)
+        await PayoutDraftAction(sheet, 1, 'cancel').callback(interaction)
+        confirmation = interaction.edit_original_response.call_args.kwargs['view']
+        self.store.edit_ranked_payout(str(GUILD_ID), str(ADMIN_ID), sheet['id'],
+                                      sheet['revision'], PLAYERS[0], 'exclude')
+        with self.assertRaises(UserError):
+            await confirmation.confirm.callback(self.interaction())
+        self.assertEqual(self.store.payout_sheet(str(GUILD_ID), sheet['id'])['state'], 'prepared')
+        self.message.edit.assert_not_awaited()
+
     async def test_publication_requires_paid_and_includes_all_pages_without_mentions(self):
         sheet = self.prepared()
         for state in ('prepared', 'approved'):
@@ -178,3 +221,26 @@ class RankedPayoutUITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Ознакомлен', private['embeds'][0].description)
         self.assertIn('Показать уведомление', [item.label for item in private['view'].children
                                                 if isinstance(item, discord.ui.Button)])
+
+    async def test_picker_uses_display_names_and_reuses_fetched_label_after_selection(self):
+        sheet = self.prepared()
+        self.guild.get_member.side_effect = lambda ident: (
+            SimpleNamespace(display_name='Tony Molchyn | 4784') if ident == int(PLAYERS[0]) else None
+        )
+        self.guild.fetch_member.side_effect = None
+        self.guild.fetch_member.return_value = SimpleNamespace(display_name='Alex Quinn | 1717')
+        admin = self.interaction(values=(PLAYERS[1],))
+        view = (await ranked_admin_view(admin, self.store, sheet))['view']
+        select = view.children[0]
+        self.assertEqual([(option.label, option.value) for option in select.options],
+                         [('Tony Molchyn | 4784', PLAYERS[0]), ('Alex Quinn | 1717', PLAYERS[1])])
+        await select.callback(admin)
+        replaced = admin.edit_original_response.await_args.kwargs['view'].children[0]
+        self.assertEqual([option.label for option in replaced.options if option.default], ['Alex Quinn | 1717'])
+        self.guild.fetch_member.assert_awaited_once_with(int(PLAYERS[1]))
+
+    async def test_picker_has_descriptive_fallback_when_member_lookup_fails(self):
+        view = (await ranked_admin_view(self.interaction(), self.store, self.prepared()))['view']
+        for option in view.children[0].options:
+            self.assertTrue(option.label.startswith('Участник'))
+            self.assertNotIn(option.value, option.label)

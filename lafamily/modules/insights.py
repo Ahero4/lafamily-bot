@@ -13,14 +13,15 @@ from lafamily.confirmations import ConfirmAction
 from lafamily.errors import UserError
 from lafamily.permissions import require_access_async
 from lafamily.modules.events.payout_notices import payout_notice_destination
+from lafamily.modules.events.payout_rank_roles import complete_ranked_payout
 from lafamily.modules.events.ranked_payouts import (
-    open_ranked_payout, publish_ranked_payout, ranked_admin_view, refresh_payout_draft,
+    cancel_payout_draft, open_ranked_payout, publish_ranked_payout, ranked_admin_view, refresh_payout_draft,
 )
 from lafamily.modules.events.time import MOSCOW, display_date, timestamp, week_range
 from lafamily.modules.prices.categories import CATEGORIES
 from lafamily.modules.prices.parser import LIMITS, PRODUCTS
 
-STATES = {'prepared':'Подготовлена','approved':'Утверждена','paid':'Выплачена'}
+STATES = {'prepared': 'Подготовлена', 'approved': 'Утверждена', 'paid': 'Выплачена', 'cancelled': 'Отменена'}
 
 
 def profile_card(member_id, data, subscriptions):
@@ -50,9 +51,12 @@ def profile_card(member_id, data, subscriptions):
 
 
 def sheet_text(sheet):
-    return (f'**Ведомость #{sheet["id"]} — {STATES[sheet["state"]]}**\n'
-            f'{display_date(sheet["start_at"])} — {display_date(sheet["end_at"])} МСК\n'
-            f'Банк: ${sheet["bank"]:,}; участников: {len(sheet["rows"])}.\n'+
+    header = (f'**Ведомость #{sheet["id"]} — {STATES[sheet["state"]]}**\n'
+              f'{display_date(sheet["start_at"])} — {display_date(sheet["end_at"])} МСК\n'
+              f'Банк: ${sheet["bank"]:,}; участников: {len(sheet["rows"])}.')
+    if sheet['state'] == 'cancelled':
+        return header
+    return (header + '\n' +
             '\n'.join(f'<@{r["user_id"]}> — {r["points"]} балл. → ${r["amount"]:,}' for r in sheet['rows'][:15])+
             '\nПолный снимок — в CSV. Статус выплаты — отметка администратора; деньги бот не переводит.')
 
@@ -197,27 +201,41 @@ def register_insights(tree, client, store, guild_id):
             await interaction.edit_original_response(content=sheet_text(sheet), attachments=[sheet_file(sheet)],
                                                      allowed_mentions=discord.AllowedMentions.none())
 
-    @sheets.command(name='статус',description='Утвердить ведомость или отметить выплату',extras={'access':'admin'})
+    @sheets.command(name='статус',description='Утвердить, отменить ведомость или отметить выплату',extras={'access':'admin'})
     @app_commands.rename(number='номер',state='статус')
-    @app_commands.choices(state=[app_commands.Choice(name='Утверждена',value='approved'),app_commands.Choice(name='Выплачена',value='paid')])
+    @app_commands.choices(state=[app_commands.Choice(name=STATES[value], value=value)
+                                for value in ('approved', 'paid', 'cancelled')])
     async def status(interaction:discord.Interaction,number:app_commands.Range[int,1],state:str):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await require_access_async(interaction,store,'admin')
         sheet = await database_call(store,'payout_sheet',str(interaction.guild_id),number)
+        if state == 'cancelled' and sheet['state'] not in ('prepared', 'cancelled'):
+            raise UserError('Отменить можно только черновик ведомости.')
         async def apply(current):
-            options = {'revision': sheet['revision']} if sheet['ranked'] else {}
-            updated = await database_call(store, 'transition_payout', str(current.guild_id), str(current.user.id),
-                                          number, state, **options)
+            if state == 'cancelled':
+                return await cancel_payout_draft(current, store, sheet)
+            role_report = ''
+            if state == 'paid' and sheet['ranked']:
+                updated, role_report = await complete_ranked_payout(current, store, sheet)
+            else:
+                options = {'revision': sheet['revision']} if sheet['ranked'] else {}
+                updated = await database_call(store, 'transition_payout', str(current.guild_id), str(current.user.id),
+                                              number, state, **options)
             if updated['ranked']:
                 result = f'Ведомость #{number} — {STATES[updated["state"]]}.'
+                if role_report:
+                    result += f'\n{role_report}'
                 try:
                     await refresh_payout_draft(current, store, updated)
                 except UserError as error:
                     result += f' {error}'
                 return result
             return sheet_text(updated)
-        await interaction.edit_original_response(content=f'Ведомость #{number}: ${sheet["bank"]:,}. Отметить «{STATES[state]}»?',
-                                                  view=ConfirmAction(store,interaction,'admin',apply))
+        prompt = (f'Отменить черновик ведомости #{number}?' if state == 'cancelled'
+                  else f'Ведомость #{number}: ${sheet["bank"]:,}. Отметить «{STATES[state]}»?')
+        if state == 'paid' and sheet['ranked']:
+            prompt += '\nБот сверит роли 5-го и 6-го рангов по ведомости.'
+        await interaction.edit_original_response(content=prompt, view=ConfirmAction(store, interaction, 'admin', apply))
 
     @prices.command(name='история',description='Динамика цены товара: таблица, CSV и график',extras={'access':'all'})
     @app_commands.rename(item='товар',days='дней')
