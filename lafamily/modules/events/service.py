@@ -97,10 +97,11 @@ class EventService:
         original = await interaction.original_response()
         view = await self.new_view_async(draft)
         async with view.lock:
+            expires_at = (view.expires_at if draft.is_direct
+                          else time.time() + max(0, view.expires_at - time.monotonic()))
             try:
                 await database_call(self.store, "begin_report_draft", draft, str(interaction.channel_id),
-                                    str(original.id), time.time() + max(0, view.expires_at - time.monotonic()),
-                                    needs_refresh=True)
+                                    str(original.id), expires_at, needs_refresh=True)
             except BaseException:
                 view.finish()
                 raise
@@ -108,7 +109,14 @@ class EventService:
             view.publication_pending = view.needs_refresh = True
             view.message = interaction.channel.get_partial_message(original.id)
             view.bind(interaction)
-            await interaction.edit_original_response(**view.payload())
+            payload = view.payload()
+            try:
+                await interaction.edit_original_response(**payload)
+            except (discord.HTTPException, aiohttp.ClientError, OSError):
+                # Discord мог показать карточку до того, как SDK получил ответ и привязал View.
+                if draft.is_direct:
+                    interaction.client.add_view(view, message_id=original.id)
+                raise
             await view.mark_shown()
 
     async def restore(self, client):
@@ -117,13 +125,15 @@ class EventService:
             await database_call(self.store, "clear_report_drafts", str(guild_id))
             return
         for row in await database_call(self.store, "open_report_drafts", str(guild_id)):
-            remaining = row["expires_at"] - time.time()
-            if remaining <= 0:
+            draft = row["draft"]
+            remaining = None if draft.is_direct else row["expires_at"] - time.time()
+            if remaining is not None and remaining <= 0:
                 continue
-            view = self.new_view(row["draft"])
+            view = self.new_view(draft)
             view.persisted = True
             view.timeout = None
-            view.expires_at = time.monotonic() + remaining
+            if remaining is not None:
+                view.expires_at = time.monotonic() + remaining
             view.page = row["page"]
             view.roster_revision = row["revision"]
             view.pending = row["pending"]
@@ -152,6 +162,13 @@ class EventService:
                         if any(getattr(item, "custom_id", None) == view.discard.custom_id
                                for item in layout.walk_children()):
                             view.publication_pending = False
+                            old_hint = ('Черновик действует 1 час. '
+                                        'При подтверждении баллы получат только участники состава.')
+                            if view.draft.is_direct and any(
+                                isinstance(item, discord.ui.TextDisplay) and old_hint in item.content.splitlines()
+                                for item in layout.children
+                            ):
+                                await view.edit_layout(message.edit)
                             continue
                     await view.delete_snapshot()
                     view.finish()

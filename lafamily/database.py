@@ -10,7 +10,7 @@ from time import time
 from uuid import uuid4
 
 from lafamily.errors import UserError
-from lafamily.modules.events.models import Draft
+from lafamily.modules.events.models import DIRECT_REPORT_REQUEST_PREFIX, Draft
 from lafamily.modules.events.time import timestamp
 from lafamily.price_delivery_store import PriceDeliveryStore
 from lafamily.price_dm_store import PriceDmStore
@@ -313,9 +313,11 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
 
     def open_report_drafts(self, guild_id: str) -> list[dict]:
         with self.transaction():
+            prefix = DIRECT_REPORT_REQUEST_PREFIX
             self.db.execute("""DELETE FROM report_drafts WHERE guild_id=? AND
-                (expires_at<=? OR request_id IN (SELECT request_id FROM reports WHERE guild_id=?))""",
-                (guild_id, time(), guild_id))
+                ((expires_at<=? AND substr(request_id,1,?)<>?)
+                    OR request_id IN (SELECT request_id FROM reports WHERE guild_id=?))""",
+                (guild_id, time(), len(prefix), prefix, guild_id))
             rows = self.db.execute("""SELECT card_channel_id, message_id, expires_at, draft_json, page,
                 revision, pending_json, needs_refresh FROM report_drafts WHERE guild_id=?""", (guild_id,))
             drafts = []
@@ -339,8 +341,8 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
             if existing is not None:
                 return self.report(draft.guild_id, existing)
             if require_open_draft and not self.db.execute("""SELECT 1 FROM report_drafts
-                    WHERE guild_id=? AND request_id=? AND expires_at>?""",
-                    (draft.guild_id, draft.request_id, time())).fetchone():
+                    WHERE guild_id=? AND request_id=? AND (? OR expires_at>?)""",
+                    (draft.guild_id, draft.request_id, draft.is_direct, time())).fetchone():
                 raise UserError("Черновик истёк, закрыт или заменён новым.")
             # Настройки могли измениться во время сетевой проверки состава.
             # Повторная проверка и запись выполняются в одной транзакции.

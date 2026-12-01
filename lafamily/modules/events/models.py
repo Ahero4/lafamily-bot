@@ -36,3 +36,7 @@ class Draft:
     available_mvp_bonus: int = 0
     duplicate_ack: str = ''
     enforce_duplicates: bool = False
+
+    @property
+    def is_direct(self) -> bool:
+        return self.request_id.startswith(DIRECT_REPORT_REQUEST_PREFIX)

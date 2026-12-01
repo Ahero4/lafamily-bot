@@ -3,6 +3,8 @@
 import asyncio
 from dataclasses import replace
 from functools import partial
+from math import inf
+import re
 import time
 from typing import TYPE_CHECKING
 
@@ -129,12 +131,27 @@ def closed_draft(text):
     return {'view': layout, 'allowed_mentions': discord.AllowedMentions.none()}
 
 
+async def close_draft_card(interaction, text):
+    payload = closed_draft(text)
+    try:
+        await interaction.edit_original_response(**payload)
+    except (discord.HTTPException, aiohttp.ClientError, OSError):
+        message = getattr(interaction, 'message', None)
+        try:
+            if message is None:
+                raise
+            await message.edit(**payload)
+        except (discord.HTTPException, aiohttp.ClientError, OSError) as error:
+            log_error("Не удалось закрыть карточку черновика", error)
+            raise UserError("Discord не обновил карточку. Повторите отмену черновика.") from error
+
+
 async def show_saved_draft(interaction, report_id):
     content = f"Отчёт #{report_id} уже сохранён. Откройте его через /мп посмотреть."
     try:
-        await interaction.edit_original_response(**closed_draft(content))
-    except (discord.HTTPException, aiohttp.ClientError, OSError) as error:
-        log_error("Не удалось убрать кнопки сохранённого отчёта", error)
+        await close_draft_card(interaction, content)
+    except UserError:
+        content += " Discord не обновил карточку."
     await interaction.followup.send(content, ephemeral=True)
 
 
@@ -144,10 +161,43 @@ class DraftDecisionButton(discord.ui.Button):
         return False
 
 
+_DRAFT_CONTROL_HANDLED = 'lafamily.report_draft_control_handled'
+_DRAFT_REQUEST = (rf"(?:{DIRECT_REPORT_REQUEST_PREFIX})?"
+                  r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_DRAFT_CONTROLS = re.compile(
+    rf"mp:(?P<action>add|clear|allow_duplicate|outcome|mvp|join|leave|refresh|voice|remove|page):"
+    rf"(?P<request_id>{_DRAFT_REQUEST})(?P<suffix>(?::[0-9]{{1,20}}){{0,2}})"
+)
+
+
+async def answer_stale_draft_control(interaction: discord.Interaction):
+    if (interaction.type != discord.InteractionType.component or interaction.response.is_done()
+            or getattr(interaction, 'extras', {}).get(_DRAFT_CONTROL_HANDLED)):
+        return
+    data = interaction.data or {}
+    custom_id = data.get('custom_id', '')
+    match = _DRAFT_CONTROLS.fullmatch(custom_id)
+    if not match or match['suffix'].count(':') != {'page': 1, 'remove': 2}.get(match['action'], 0):
+        return
+    client, message = interaction.client, interaction.message
+    if (interaction.guild_id != client.config.guild_id or interaction.guild is None
+            or message is None or message.guild is None or message.guild.id != interaction.guild_id
+            or message.author.id != client.user.id):
+        return
+    for view in client.events.views.values():
+        if (view.draft.guild_id == str(interaction.guild_id) and view.draft.request_id == match['request_id']
+                and view.message is not None and view.message.id == message.id
+                and view.message.channel.id == message.channel.id):
+            await send_error(interaction, UserError("Карточка изменилась. Нажмите «Обновить» и повторите действие."))
+            return
+    await send_error(interaction, UserError(
+        "Состав черновика недоступен. Автор или руководство могут закрыть карточку кнопкой «Отменить черновик»."
+    ))
+
+
 class DraftDecision(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=rf"mp:(?P<action>confirm|discard):(?P<request_id>(?:{DIRECT_REPORT_REQUEST_PREFIX})?"
-             r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    template=rf"mp:(?P<action>confirm|discard):(?P<request_id>{_DRAFT_REQUEST})",
 ):
     def __init__(self, item, action, request_id):
         super().__init__(item)
@@ -198,14 +248,14 @@ class DraftDecision(
             return
         if self.action == "confirm":
             raise UserError(
-                "Черновик истёк или его состав не был сохранён до перезапуска. "
+                "Список участников этого черновика недоступен. "
                 "Закройте карточку кнопкой «Отменить черновик»."
             )
-        await interaction.edit_original_response(**closed_draft("Карточка черновика закрыта."))
+        await close_draft_card(interaction, "Карточка черновика закрыта.")
 
 
 class ReportView(discord.ui.LayoutView):
-    """Черновик живёт 1 час; им управляют автор и руководство сервера."""
+    """Карточка черновика для автора и руководства сервера."""
 
     PAGE_SIZE = 6
     add_row = discord.ui.ActionRow()
@@ -217,10 +267,10 @@ class ReportView(discord.ui.LayoutView):
     def __init__(self, service: "EventService", draft: Draft):
         # Каждый клик даёт свежий interaction; таймер завершения редактирует
         # обычное сообщение через bot API, без зависимости от 15-минутного токена.
-        super().__init__(timeout=3600)
+        super().__init__(timeout=None if draft.is_direct else 3600)
         self.service = service
         self.draft = draft
-        self.expires_at = time.monotonic() + 3600
+        self.expires_at = inf if draft.is_direct else time.monotonic() + 3600
         self.persisted = False
         self.publication_pending = False
         self.lock = asyncio.Lock()
@@ -270,6 +320,15 @@ class ReportView(discord.ui.LayoutView):
         level = "organizer" if removal or str(interaction.user.id) == self.draft.organizer_id else "manager"
         await require_access_async(interaction, self.service.store, level)
 
+    def _dispatch_item(self, item, interaction):
+        task = super()._dispatch_item(item, interaction)
+        extras = getattr(interaction, 'extras', None)
+        if task is not None and extras is not None:
+            # discord.py 2.7.1 вызывает этот метод до on_interaction.
+            # Отмечаем только действие, которому ViewStore действительно назначил обработчик.
+            extras[_DRAFT_CONTROL_HANDLED] = True
+        return task
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         try:
             # Проверка роли выполняется после defer в dispatch, до операций с данными.
@@ -310,7 +369,9 @@ class ReportView(discord.ui.LayoutView):
         if pending:
             lines.append(f'Ожидают проверки: {len(pending)} · всего с заявками: {len(members) + len(pending)}\n' + ', '.join(f'<@{member}>' for member in pending))
         lines.extend(['', 'Для записи нажмите «Участвовать», для снятия своей заявки — «Выйти». Кнопками ❌ «Организатор / админ» могут пользоваться организаторы, руководство и администраторы сервера.',
-                      'Черновик действует 1 час. При подтверждении баллы получат только участники состава.',
+                      ('Черновик открыт до подтверждения, отмены или замены. '
+                       if self.draft.is_direct else 'Черновик действует 1 час. ')
+                      + 'При подтверждении баллы получат только участники состава.',
                       f'**Состав: {len(members)}/100** · страница {self.page + 1}/{last_page + 1}'])
         if notice:
             lines.insert(0, notice + '\n')
@@ -430,7 +491,7 @@ class ReportView(discord.ui.LayoutView):
 
     def bind(self, interaction: discord.Interaction | None):
         self.original = interaction
-        if self.expiry_handle is None:
+        if not self.draft.is_direct and self.expiry_handle is None:
             self.expiry_handle = asyncio.get_running_loop().call_later(
                 max(0, self.expires_at - time.monotonic()), lambda: asyncio.create_task(self.on_timeout()))
 
@@ -455,7 +516,7 @@ class ReportView(discord.ui.LayoutView):
 
     async def on_timeout(self):
         async with self.lock:
-            if not self.finished:
+            if not self.draft.is_direct and not self.finished:
                 await self.retire("Срок черновика истёк. Создайте новый через /мп создать.")
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item):
@@ -482,7 +543,7 @@ class ReportView(discord.ui.LayoutView):
                     content = "Карточка черновика закрыта."
                 else:
                     content = "Черновик отменён. Очки не начислялись."
-                await interaction.edit_original_response(**closed_draft(content))
+                await close_draft_card(interaction, content)
                 return
             await self.validate(interaction)
             self.original = interaction

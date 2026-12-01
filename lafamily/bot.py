@@ -25,7 +25,7 @@ from lafamily.errors import UserError
 from lafamily.database import Store
 from lafamily.modules.events.commands import install_commands
 from lafamily.modules.events.service import EventService
-from lafamily.modules.events.ui import DraftDecision
+from lafamily.modules.events.ui import DraftDecision, answer_stale_draft_control
 from lafamily.modules.events.payout_notices import PayoutNoticeButton
 from lafamily.modules.events.ranked_payouts import PayoutDraftAction, PayoutPublicationUpdates
 from lafamily.responses import send_error
@@ -122,6 +122,9 @@ class FamilyBot(discord.Client):
             raise UserError("Не удалось зарегистрировать команды. Проверьте доступ к Discord, "
                             "DISCORD_GUILD_ID и права приложения; затем перезапустите бота.") from error
         logger.info("Команды LaFamily зарегистрированы на сервере %s: %s", self.config.guild_id, len(commands))
+
+    async def on_interaction(self, interaction):
+        await answer_stale_draft_control(interaction)
 
     async def on_message(self, message):
         if not self.backups.restoring:
