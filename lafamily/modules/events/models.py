@@ -1,14 +1,23 @@
 """Данные черновика отделены от интерфейса Discord и проверяются без подключения."""
 
 from dataclasses import dataclass, field
+import re
 from uuid import uuid4
 
+from lafamily.errors import UserError
 
 DIRECT_REPORT_REQUEST_PREFIX = "mp-direct:"
 
 
 def new_direct_report_request_id() -> str:
     return DIRECT_REPORT_REQUEST_PREFIX + str(uuid4())
+
+
+def parse_event_type_id(kind: str) -> int:
+    kind_id = int(kind) if re.fullmatch(r"[0-9]{1,19}", kind) else 0
+    if not 0 < kind_id <= 2**63 - 1:
+        raise UserError("Выберите активный вид МП из подсказок.")
+    return kind_id
 
 
 @dataclass

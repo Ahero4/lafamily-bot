@@ -16,7 +16,7 @@ from lafamily.release import VERSION, LATEST_UPDATE
 from lafamily.async_database import database_call
 from lafamily.info import send_info, send_farm_info, send_admin_info, send_command_list
 from lafamily.command_groups import command_group
-from lafamily.modules.events.models import Draft, new_direct_report_request_id
+from lafamily.modules.events.models import Draft, new_direct_report_request_id, parse_event_type_id
 from lafamily.modules.events.payout_calculation import MAX_RANK_THRESHOLD
 from lafamily.modules.events.ranked_payouts import open_ranked_payout
 from lafamily.modules.events.ranking import RANKING_PAGE_SIZE, RankingView
@@ -63,7 +63,7 @@ class EventCommands(app_commands.Group):
         settings = await database_call(self.service.store, "settings", guild_id)
         if not settings:
             raise UserError("Сначала администратор должен выполнить /бот настройки.")
-        event_type = await database_call(self.service.store, "event_type", guild_id, int(kind)) if kind.isascii() and kind.isdigit() else None
+        event_type = await database_call(self.service.store, "event_type", guild_id, parse_event_type_id(kind))
         if not event_type:
             raise UserError("Выберите активный вид МП из подсказок.")
         draft = Draft(
@@ -156,9 +156,8 @@ class EventCommands(app_commands.Group):
     async def disable_type(self, interaction: discord.Interaction, kind: str):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await require_access_async(interaction, self.service.store, "manager")
-        if not kind.isascii() or not kind.isdigit():
-            raise UserError("Выберите активный вид МП из подсказок.")
-        await database_call(self.service.store, "disable_type", str(interaction.guild_id), str(interaction.user.id), int(kind))
+        await database_call(self.service.store, "disable_type", str(interaction.guild_id),
+                            str(interaction.user.id), parse_event_type_id(kind))
         await interaction.edit_original_response(content="Вид МП отключён. История начислений сохранена.")
 
     @disable_type.autocomplete("kind")
@@ -210,10 +209,7 @@ class EventCommands(app_commands.Group):
         candidate = dict(report)
         candidate.pop("last_edit", None)
         if kind is not None:
-            kind_id = int(kind) if re.fullmatch(r"[0-9]{1,19}", kind) else 0
-            event_type = None
-            if 0 < kind_id <= 2**63 - 1:
-                event_type = await database_call(store, "event_type", guild_id, kind_id)
+            event_type = await database_call(store, "event_type", guild_id, parse_event_type_id(kind))
             if not event_type:
                 raise UserError("Выберите активный вид МП из подсказок.")
             candidate["type_name"] = event_type["name"]

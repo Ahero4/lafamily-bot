@@ -55,6 +55,29 @@ class PortalDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sql)
         self.assertNotRegex(' '.join(sql).lower(), r'\b(reports|report_members|planned_events|planned_signups)\b')
 
+    async def test_empty_portal_requests_existing_snapshots_again(self):
+        client = Mock(config=SimpleNamespace(guild_id=G), backups=SimpleNamespace(restoring=False),
+                      store=self.store, events=SimpleNamespace(views={}))
+        sync = PortalSync(client)
+        sync.channels = {C}
+        self.store.portal_scan(G, {C}, [])
+        self.store.portal_ack(self.store.portal_batch(G))
+
+        session = Mock()
+        response = session.post.return_value = MagicMock()
+        response.__aenter__.return_value = Mock(
+            status=200, json=AsyncMock(return_value={'commands': [], 'resendSnapshots': True}))
+        self.assertTrue(await sync.exchange(session))
+        sent = session.post.call_args.kwargs['json']
+        self.assertEqual(sent['events'], [])
+        self.assertIs(sent['hasSnapshots'], True)
+
+        response.__aenter__.return_value.json.return_value = {'commands': []}
+        await sync.exchange(session)
+        resent = session.post.call_args.kwargs['json']['events']
+        self.assertEqual([row['id'] for row in resent], [str(self.event['id'])])
+        self.assertEqual(self.store.portal_batch(G)['events'], [])
+
     async def test_idle_and_busy_polling(self):
         for busy, upper_bound in ((False, 0.5), (True, 0.05)):
             client = Mock(config=SimpleNamespace(guild_id=G), backups=SimpleNamespace(restoring=False))

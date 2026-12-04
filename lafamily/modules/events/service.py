@@ -161,7 +161,6 @@ class EventService:
                         layout = discord.ui.LayoutView.from_message(message)
                         if any(getattr(item, "custom_id", None) == view.discard.custom_id
                                for item in layout.walk_children()):
-                            view.publication_pending = False
                             old_hint = ('Черновик действует 1 час. '
                                         'При подтверждении баллы получат только участники состава.')
                             if view.draft.is_direct and any(
@@ -169,6 +168,7 @@ class EventService:
                                 for item in layout.children
                             ):
                                 await view.edit_layout(message.edit)
+                            view.publication_pending = False
                             continue
                     await view.delete_snapshot()
                     view.finish()

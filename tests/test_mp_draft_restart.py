@@ -13,6 +13,7 @@ from discord.components import _component_factory
 from lafamily.bot import FamilyBot
 from lafamily.config import Config
 from lafamily.database import Store
+from lafamily.errors import UserError
 from lafamily.modules.events.time import timestamp
 
 
@@ -270,6 +271,39 @@ class DraftRestartTests(unittest.IsolatedAsyncioTestCase):
         number = self.store.report_number_by_request(str(GUILD), request_id)
         self.assertCountEqual(self.store.report(str(GUILD), number)["members"], [str(member) for member in ROSTER])
         self.report_channel.send.assert_awaited_once()
+
+    async def test_commands_report_invalid_event_type_without_a_database_error(self):
+        group = self.bot.tree.get_command("мп", guild=discord.Object(id=GUILD))
+        invalid_id = str(2**63)
+        with self.assertRaisesRegex(UserError, "Выберите активный вид МП"):
+            await group.get_command("создать").callback(group, self.interaction(), kind=invalid_id)
+        types = group.get_command("виды")
+        with self.assertRaisesRegex(UserError, "Выберите активный вид МП"):
+            await types.get_command("отключить").callback(group, self.interaction(roles=("manager",)), kind=invalid_id)
+        now = datetime.now(UTC)
+        event = self.store.create_planned_event(str(GUILD), str(ACTOR), "planning-test", str(CHANNEL),
+                                                "МП", timestamp(now - timedelta(hours=1)), 10,
+                                                now=now - timedelta(hours=2))
+        planned = group.get_command("запись").get_command("отчёт")
+        with self.assertRaisesRegex(UserError, "Выберите активный вид МП"):
+            await planned.callback(self.interaction(), number=event["id"], kind="²")
+        self.assertIsNotNone(self.store.event_type(str(GUILD), self.kind["id"]))
+
+    async def test_old_draft_hint_is_retried_after_failed_edit(self):
+        view = await self.create_draft()
+        self.message.components[0].content = self.public_card_text().replace(
+            "Черновик открыт до подтверждения, отмены или замены.", "Черновик действует 1 час.")
+        await self.stop()
+        await self.start()
+
+        self.message.edit.side_effect = OSError("temporary Discord error")
+        await self.bot.events.resume_publications(self.bot)
+        self.assertIn("Черновик действует 1 час", self.public_card_text())
+
+        self.message.edit.side_effect = self.edit
+        await self.bot.events.resume_publications(self.bot)
+        self.assertNotIn("Черновик действует 1 час", self.public_card_text())
+        self.assertEqual(self.bot.events.views[(str(GUILD), str(ACTOR))].draft.request_id, view.draft.request_id)
 
     async def test_legacy_pagination_without_snapshot_receives_reply_and_can_close(self):
         view = await self.create_draft()

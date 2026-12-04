@@ -125,6 +125,9 @@ class PortalStore:
         # Bootstrap an empty/recovered portal from durable source data.
         self.db.execute('UPDATE portal_snapshots SET sent=0 WHERE guild=?', (guild,))
 
+    def portal_has_snapshots(self, guild):
+        return self.db.execute('SELECT 1 FROM portal_snapshots WHERE guild=? LIMIT 1', (guild,)).fetchone() is not None
+
     def portal_batch(self, guild):
         batch = {'guildId': guild, 'events': [], 'profiles': [], 'results': []}
         for kind in ('events', 'profiles'):

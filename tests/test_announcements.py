@@ -125,8 +125,19 @@ class AnnouncementTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(view.stop)
         with patch('lafamily.planning_store.timestamp', return_value=timestamp(START - timedelta(minutes=10))):
             await view.choose(interaction, 'going')
+            interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            interaction.edit_original_response.assert_awaited_once_with(content='Вы в основном составе.')
+            self.assertEqual(self.store.planned_by_message(G, '789')['going'], ['222222222222222222'])
+
+            # The registration persists even when Discord cannot refresh the public count.
+            message.edit.side_effect = OSError('temporary Discord error')
+            retry = SimpleNamespace(**{**vars(interaction), 'response': SimpleNamespace(defer=AsyncMock()),
+                                       'edit_original_response': AsyncMock()})
+            await view.choose(retry, 'maybe')
+            retry.edit_original_response.assert_awaited_once_with(content='Вы в списке «Возможно».')
         event = self.store.planned_by_message(G, '789')
-        self.assertEqual(event['going'], ['222222222222222222'])
+        self.assertEqual(event['going'], [])
+        self.assertEqual(event['maybe'], ['222222222222222222'])
         await self.service.tick(START - timedelta(minutes=9))
         self.channel.send.assert_awaited_once()
 

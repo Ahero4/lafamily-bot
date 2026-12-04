@@ -105,6 +105,8 @@ class PortalSync:
         batch = await self.db('portal_batch', self.guild)
         batch['bootstrapId'] = self.bootstrap_id
         batch['caughtUp'] = len(batch['events']) < 10 and len(batch['profiles']) < 10
+        if not batch['events'] and not batch['profiles']:
+            batch['hasSnapshots'] = await self.db('portal_has_snapshots', self.guild)
         async with session.post(self.url, json=batch, allow_redirects=False) as response:
             if response.status != 200:
                 raise RuntimeError(f'Portal HTTP {response.status}')
@@ -113,12 +115,15 @@ class PortalSync:
         if not isinstance(commands, list):
             raise ValueError('Invalid portal command list')
         await self.db('portal_ack', batch)
+        resend = data.get('resendSnapshots') is True
+        if resend:
+            await self.db('portal_resend', self.guild)
         if commands and not self.client.backups.restoring:
             for cmd in commands:
                 self.pending_commands.setdefault(cmd['id'], cmd)
             if not self.command_task or self.command_task.done():
                 self.command_task = asyncio.create_task(self.apply_commands())
-        return any(batch[key] for key in ('events', 'profiles', 'results'))
+        return resend or any(batch[key] for key in ('events', 'profiles', 'results'))
 
     async def apply_commands(self):
         while self.pending_commands:

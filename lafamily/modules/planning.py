@@ -4,6 +4,7 @@ import asyncio
 import csv
 from io import BytesIO,StringIO
 
+import aiohttp
 import discord
 from discord import app_commands
 
@@ -12,7 +13,7 @@ from lafamily.command_groups import command_group
 from lafamily.errors import UserError
 from lafamily.permissions import require_access_async
 from lafamily.responses import send_error
-from lafamily.modules.events.models import Draft
+from lafamily.modules.events.models import Draft, parse_event_type_id
 from lafamily.modules.events.time import timestamp, parse_start
 
 
@@ -43,7 +44,7 @@ class SignupView(discord.ui.View):
     async def on_error(self,interaction,error,item):await send_error(interaction,error)
 
     async def choose(self,interaction,choice):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not interaction.guild or interaction.user.bot or interaction.message.author.id!=interaction.client.user.id:
             raise UserError('Записаться может участник сервера в карточке этого бота.')
         if not interaction.channel.permissions_for(interaction.user).view_channel:
@@ -62,7 +63,7 @@ class SignupView(discord.ui.View):
             try:
                 embed = signup_count_embed(interaction.message.embeds[0], event)
                 await interaction.message.edit(embed=embed,allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
+            except (discord.HTTPException, aiohttp.ClientError, OSError):
                 pass  # Запись уже сохранена; актуальный состав доступен командой.
         where='Вы отказались от участия.' if choice=='no' else ('Вы в списке «Возможно».' if choice=='maybe' else
             ('Вы в основном составе.' if str(interaction.user.id) in event['going'] else 'Вы в резерве; освободившиеся места распределяются по порядку записи.'))
@@ -133,8 +134,7 @@ def register_planning(tree,client,store,guild_id):
         await database_call(store, 'ensure_channel_separation', str(interaction.guild_id), str(interaction.channel_id))
         event=await database_call(store,'planned_event',str(interaction.guild_id),number)
         if event['starts_at']>timestamp():raise UserError('До начала МП отчёт создать нельзя.')
-        if not kind.isdigit():raise UserError('Выберите вид МП из подсказки.')
-        item=await database_call(store,'event_type',str(interaction.guild_id),int(kind))
+        item=await database_call(store,'event_type',str(interaction.guild_id),parse_event_type_id(kind))
         if not item:raise UserError('Вид МП недоступен.')
         settings=await database_call(store,'settings',str(interaction.guild_id))
         if not settings:raise UserError('Сначала /бот настройки.')
