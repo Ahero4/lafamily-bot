@@ -14,7 +14,7 @@ from lafamily.errors import UserError
 from lafamily.modules.admin_start import admin_setup_guide
 from lafamily.release import VERSION, LATEST_UPDATE
 from lafamily.async_database import database_call
-from lafamily.info import send_info, send_farm_info, send_payout_info, send_admin_info, send_command_list
+from lafamily.info import send_info, send_farm_info, send_payout_info, send_admin_info, send_command_list, send_help_menu
 from lafamily.command_groups import command_group
 from lafamily.modules.events.models import Draft, new_direct_report_request_id, parse_event_type_id
 from lafamily.modules.events.payout_calculation import MAX_RANK_THRESHOLD
@@ -428,10 +428,10 @@ def install_commands(tree: app_commands.CommandTree, service: EventService, guil
     async def command_list(interaction: discord.Interaction):
         await send_command_list(interaction, tree)
 
-    @tree.command(name="помощь", description="Общая справка по командам и правам (как /инфо общее)", guild=guild)
+    @tree.command(name="помощь", description="Тематическая справка по командам бота", guild=guild)
     @app_commands.guild_only()
     async def help_command(interaction: discord.Interaction):
-        await send_info(interaction, tree, service.store)
+        await send_help_menu(interaction, tree, service.store)
 
 
     @bot_group.command(name="статус", description="Сообщить в текущий чат, что бот запущен и готов к работе", extras={"access": "all"})
@@ -472,7 +472,7 @@ def install_commands(tree: app_commands.CommandTree, service: EventService, guil
         embed.add_field(name="Если хочется разобраться подробнее", value=
             "📋 `/команды` — список всех команд по разделам без описаний.\n"
             "🌾 `/инфо фарм` — цены и подписки.\n"
-            "📖 `/инфо общее` или `/помощь` — команды участников и организаторов.\n"
+            "📖 `/помощь` — тематическая справка. `/инфо общее` — команды участников и организаторов.\n"
             "🛠️ Администраторам и руководству: `/инфо админ` — настройки и управление ботом.\n"
             "Не хватает доступа? Обратись к руководству семьи.", inline=False)
         embed.set_footer(text="Это сообщение видишь только ты. Вернуться к нему можно командой /старт участник.")

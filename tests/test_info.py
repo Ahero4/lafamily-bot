@@ -12,7 +12,7 @@ from lafamily.config import Config
 from lafamily.database import Store
 from lafamily.errors import UserError
 from lafamily.info import (HelpPages, available, build_info, build_info_pages, build_admin_info_pages,
-                           build_farm_info)
+                           build_farm_info, registered_help_commands)
 from lafamily.info_guides import COMMAND_GUIDES
 
 GUILD = 111111111111111111
@@ -56,12 +56,13 @@ class InfoTests(unittest.IsolatedAsyncioTestCase):
         general_text,admin_text = page_text(general),page_text(admin)
         commands = [c for c in self.bot.tree.walk_commands(guild=discord.Object(id=GUILD))
                     if isinstance(c,app_commands.Command)]
+        self.assertEqual(set(COMMAND_GUIDES),
+                         {c.qualified_name for c in registered_help_commands(self.bot.tree, GUILD)})
         hidden = [c for c in commands if c.extras.get('hidden')]
         self.assertEqual([c.qualified_name for c in hidden], ['реакции массово', 'реакции подписка'])
         for command in hidden:
             self.assertNotIn('/' + command.qualified_name, general_text + admin_text)
         commands = [c for c in commands if c not in hidden]
-        self.assertEqual(set(COMMAND_GUIDES),{c.qualified_name for c in commands})
         for command in commands:
             administrative = command.extras.get('access','all') in ('manager','admin')
             text = admin_text if administrative else general_text
@@ -103,24 +104,21 @@ class InfoTests(unittest.IsolatedAsyncioTestCase):
         interaction.guild.get_role=lambda role_id: None
         self.assertIn('роль удалена или недоступна',' '.join(f.value for f in self.build(interaction).fields))
 
-    async def test_info_and_help_are_private_without_administrative_instructions(self):
-        for name in ('инфо','помощь'):
-            interaction=self.interaction(admin=True)
-            command=self.bot.tree.get_command(name,guild=discord.Object(id=GUILD))
-            if isinstance(command,app_commands.Group):
-                command=command.get_command('общее')
-            await command.callback(interaction)
-            payload=interaction.edit_original_response.call_args.kwargs
-            self.assertTrue(interaction.response.defer.call_args.kwargs['ephemeral'])
-            self.assertEqual(payload['allowed_mentions'].to_dict(),{'parse':[]})
-            self.assertEqual(payload['embed'].title,'LaFamily • команды и права')
-            view=payload['view']
-            if view:
-                self.addCleanup(view.stop)
-            text=page_text(view.pages if view else [payload['embed']])
-            self.assertNotIn('/бот отчёты',text)
-            self.assertNotIn('/анонс шаблон',text)
-            self.assertIn('/инфо админ',text)
+    async def test_general_info_is_private_without_administrative_instructions(self):
+        interaction=self.interaction(admin=True)
+        group=self.bot.tree.get_command('инфо',guild=discord.Object(id=GUILD))
+        await group.get_command('общее').callback(interaction)
+        payload=interaction.edit_original_response.call_args.kwargs
+        self.assertTrue(interaction.response.defer.call_args.kwargs['ephemeral'])
+        self.assertEqual(payload['allowed_mentions'].to_dict(),{'parse':[]})
+        self.assertEqual(payload['embed'].title,'LaFamily • команды и права')
+        view=payload['view']
+        if view:
+            self.addCleanup(view.stop)
+        text=page_text(view.pages if view else [payload['embed']])
+        self.assertNotIn('/бот отчёты',text)
+        self.assertNotIn('/анонс шаблон',text)
+        self.assertIn('/инфо админ',text)
 
     async def test_admin_info_requires_management_access_and_does_not_change_database(self):
         command=self.bot.tree.get_command('инфо',guild=discord.Object(id=GUILD)).get_command('админ')

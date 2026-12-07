@@ -8,6 +8,7 @@ from discord import app_commands
 from lafamily.access_roles import role_ids
 from lafamily.async_database import database_call
 from lafamily.errors import UserError
+from lafamily.help_topics import HELP_TOPICS, help_topic_for
 from lafamily.info_guides import COMMAND_GUIDES
 from lafamily.permissions import require_access, require_access_async
 from lafamily.responses import send_error
@@ -15,6 +16,7 @@ from lafamily.responses import send_error
 ACCESS_LABELS = {'all': 'все участники', 'organizer': 'организаторы, руководство и администраторы',
                  'manager': 'руководство и администраторы', 'admin': 'только администратор Discord'}
 SYNTAX = '`<параметр>` — обязательный, `[параметр]` — необязательный. Значения выбирайте в полях команды Discord.'
+HELP_COMMANDS_PER_PAGE = 6
 
 
 def available(interaction, store, level):
@@ -37,6 +39,28 @@ def role_label(interaction, role_id):
 def command_usage(command):
     parameters = ' '.join(f'<{p.display_name}>' if p.required else f'[{p.display_name}]' for p in command.parameters)
     return f'/{command.qualified_name}' + (f' {parameters}' if parameters else '')
+
+
+def registered_help_commands(tree, guild_id):
+    """Собрать leaf-команды глобальной регистрации и сервера без неоднозначных путей."""
+    commands = {}
+    for scope in (None, discord.Object(id=guild_id)):
+        for command in tree.walk_commands(guild=scope):
+            if isinstance(command, app_commands.Command):
+                path = command.qualified_name
+                if path in commands:
+                    raise ValueError(f'Повторяющийся путь slash-команды: /{path}')
+                commands[path] = command
+    return tuple(commands.values())
+
+
+def _command_field(interaction, store, command):
+    level = command.extras.get('access', 'all')
+    status = '✅' if available(interaction, store, level) else '🔒'
+    name = f'{status} /{command.qualified_name}'
+    guide = COMMAND_GUIDES.get(command.qualified_name, 'Выберите параметры в полях команды Discord.')
+    value = f'`{command_usage(command)}`\n{command.description}.\n**Доступ:** {ACCESS_LABELS[level]}.\n{guide}'
+    return name, value
 
 
 def _command_pages(interaction, tree, store, administrative=False):
@@ -69,11 +93,7 @@ def _command_pages(interaction, tree, store, administrative=False):
                 if isinstance(c,app_commands.Command) and not c.extras.get('hidden') and c.extras.get('access','all') in levels]
     commands.sort(key=lambda c: (levels.index(c.extras.get('access','all')),c.qualified_name))
     for command in commands:
-        level = command.extras.get('access','all')
-        status = '✅' if available(interaction,store,level) else '🔒'
-        name = f'{status} /{command.qualified_name}'
-        guide = COMMAND_GUIDES.get(command.qualified_name,'Выберите параметры в полях команды Discord.')
-        value = f'`{command_usage(command)}`\n{command.description}.\n**Доступ:** {ACCESS_LABELS[level]}.\n{guide}'
+        name, value = _command_field(interaction, store, command)
         # Один embed на страницу: оставляем запас для подвала и ограничений Discord.
         if len(page) + len(name) + len(value) > 5400 or len(page.fields) >= 24:
             pages.append(page)
@@ -97,25 +117,18 @@ def build_admin_info_pages(interaction, tree, store):
     return _command_pages(interaction,tree,store,administrative=True)
 
 
-class HelpPages(discord.ui.View):
-    def __init__(self, original, pages):
+class _PersonalHelpView(discord.ui.View):
+    def __init__(self, original, command):
         super().__init__(timeout=600)
-        self.original, self.pages = original, pages
+        self.original, self.command = original, command
         self.owner_id, self.guild_id = original.user.id, original.guild_id
-        self.index = 0
         self.lock = asyncio.Lock()
-        self.update_buttons(0)
-
-    def update_buttons(self, index):
-        self.previous.disabled = index == 0
-        self.next_page.disabled = index == len(self.pages) - 1
-        self.counter.label = f'{index+1} / {len(self.pages)}'
 
     def check_owner(self, interaction):
         if interaction.user.id != self.owner_id or interaction.guild_id != self.guild_id:
-            raise UserError('Это чужая справка. Откройте /инфо для себя.')
+            raise UserError(f'Это чужая справка. Откройте {self.command} для себя.')
         if self.is_finished():
-            raise UserError('Справка закрыта. Откройте нужный раздел /инфо заново.')
+            raise UserError(f'Справка закрыта. Откройте {self.command} заново.')
 
     async def interaction_check(self, interaction):
         try:
@@ -127,6 +140,29 @@ class HelpPages(discord.ui.View):
 
     async def on_error(self, interaction, error, item):
         await send_error(interaction,error)
+
+    async def on_timeout(self):
+        async with self.lock:
+            self.stop()
+            for item in self.children:
+                item.disabled = True
+            try:
+                await self.original.edit_original_response(view=self)
+            except discord.HTTPException:
+                pass
+
+
+class HelpPages(_PersonalHelpView):
+    def __init__(self, original, pages):
+        super().__init__(original, '/инфо')
+        self.pages = pages
+        self.index = 0
+        self.update_buttons(0)
+
+    def update_buttons(self, index):
+        self.previous.disabled = index == 0
+        self.next_page.disabled = index == len(self.pages) - 1
+        self.counter.label = f'{index+1} / {len(self.pages)}'
 
     async def move(self, interaction, delta):
         async with self.lock:
@@ -153,15 +189,107 @@ class HelpPages(discord.ui.View):
     async def next_page(self, interaction, button):
         await self.move(interaction,1)
 
-    async def on_timeout(self):
+
+def _help_topic_pages(interaction, store, title, workflow, commands):
+    def new_page(first=False):
+        description = f'{workflow}\n\n{SYNTAX}' if first else SYNTAX
+        return discord.Embed(title=f'LaFamily • {title}', description=description, colour=0x7289DA)
+
+    pages = [new_page(first=True)]
+    for command in commands:
+        name, value = _command_field(interaction, store, command)
+        if (len(pages[-1]) + len(name) + len(value) > 5400
+                or len(pages[-1].fields) >= HELP_COMMANDS_PER_PAGE):
+            pages.append(new_page())
+        pages[-1].add_field(name=name, value=value, inline=False)
+    for index, page in enumerate(pages, 1):
+        page.set_footer(text=f'Страница {index}/{len(pages)} · Справка личная')
+    return pages
+
+
+class HelpMenu(_PersonalHelpView):
+    def __init__(self, original, store, topics, commands_by_topic):
+        super().__init__(original, '/помощь')
+        self.store, self.topics, self.commands_by_topic = store, topics, commands_by_topic
+        self.initial_embed, buttons = self._screen(original)
+        self._replace_buttons(buttons)
+
+    def _replace_buttons(self, buttons):
+        self.clear_items()
+        for button in buttons:
+            self.add_item(button)
+
+    def _button(self, label, topic=None, index=0, *, disabled=False, style=discord.ButtonStyle.secondary):
+        button = discord.ui.Button(label=label, disabled=disabled, style=style)
+
+        async def open_screen(interaction):
+            await self._show(interaction, topic, index)
+
+        button.callback = open_screen
+        return button
+
+    def _screen(self, interaction, topic=None, index=0, settings=None):
+        admin = available(interaction, self.store, 'admin')
+        topic_commands = {
+            key: [c for c in commands if admin or not c.extras.get('hidden')]
+            for key, commands in self.commands_by_topic.items()
+        }
+        if not topic_commands.get(topic):
+            embed = discord.Embed(title='LaFamily • помощь', colour=0x7289DA,
+                                  description='Выберите раздел. ✅ — команда доступна вам, 🔒 — нужны другие права.')
+            buttons = []
+            for key, (title, description, _) in self.topics.items():
+                if topic_commands.get(key):
+                    embed.add_field(name=title, value=description, inline=False)
+                    buttons.append(self._button(title, key, style=discord.ButtonStyle.primary))
+            embed.set_footer(text='Справка личная. Кнопки действуют 10 минут.')
+            return embed, buttons
+
+        title, _, workflow = self.topics[topic]
+        snapshot = SimpleNamespace(settings=lambda guild_id: settings)
+        pages = _help_topic_pages(interaction, snapshot, title, workflow, topic_commands[topic])
+        index = max(0, min(index, len(pages) - 1))
+        buttons = [
+            self._button('Назад', topic, index - 1, disabled=index == 0),
+            self._button('Далее', topic, index + 1, disabled=index == len(pages) - 1,
+                         style=discord.ButtonStyle.primary),
+            self._button('К разделам'),
+        ]
+        return pages[index], buttons
+
+    async def _show(self, interaction, topic, index):
         async with self.lock:
-            self.stop()
-            for item in self.children:
-                item.disabled = True
+            self.check_owner(interaction)
+            settings = None
+            needs_roles = any(command.extras.get('access') in ('organizer', 'manager')
+                              for command in self.commands_by_topic.get(topic, ()))
+            if needs_roles and not available(interaction, self.store, 'admin'):
+                settings = await database_call(self.store, 'settings', str(interaction.guild_id))
+            embed, buttons = self._screen(interaction, topic, index, settings)
+            previous = self.children.copy()
+            self._replace_buttons(buttons)
             try:
-                await self.original.edit_original_response(view=self)
-            except discord.HTTPException:
-                pass
+                await interaction.response.edit_message(embed=embed, view=self,
+                                                        allowed_mentions=discord.AllowedMentions.none())
+            except BaseException:
+                self._replace_buttons(previous)
+                raise
+
+
+async def send_help_menu(interaction, tree, store):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    commands_by_topic = {key: [] for key in HELP_TOPICS}
+    for command in registered_help_commands(tree, interaction.guild_id):
+        commands_by_topic[help_topic_for(command.qualified_name)].append(command)
+    for commands in commands_by_topic.values():
+        commands.sort(key=lambda command: command.qualified_name)
+    view = HelpMenu(interaction, store, HELP_TOPICS, commands_by_topic)
+    try:
+        await interaction.edit_original_response(embed=view.initial_embed, view=view,
+                                                 allowed_mentions=discord.AllowedMentions.none())
+    except BaseException:
+        view.stop()
+        raise
 
 
 async def _send_pages(interaction, pages):
@@ -230,7 +358,7 @@ def build_farm_info(price_settings=None):
         'Без участника баллы получит автор команды; можно выбрать другого человека. Награда за сбор фиксированная. '
         'Свои результаты смотрите в `/баллы мои`, семейный рейтинг — в `/баллы рейтинг`.',inline=False)
     embed.add_field(name='📚 Другие разделы',value=
-        '`/инфо общее` или `/помощь` — команды участников и организаторов. '
+        '`/помощь` — тематическая справка. `/инфо общее` — команды участников и организаторов. '
         'Руководству и администраторам: `/инфо админ` — настройки скупщиков, служебные отчёты и выгрузка истории доставки.',inline=False)
     embed.set_footer(text='Справка личная. Цены сравниваются с локальным справочником максимумов.')
     return embed
