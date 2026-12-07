@@ -33,7 +33,7 @@ EXPECTED = {
     'анонс настройки':'admin','анонс шаблон':'admin','анонс разово':'admin',
     'анонс расписание':'admin','анонс список':'admin','анонс отключить':'admin',
     'анонс оповещение':'admin','анонс редактировать':'admin',
-    'инфо общее':'all','инфо фарм':'all','инфо админ':'manager',
+    'инфо общее':'all','инфо фарм':'all','инфо премии':'all','инфо админ':'manager',
     'старт участник':'all','старт админ':'admin','помощь':'all','команды':'all',
 }
 
@@ -125,6 +125,26 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         # Наличие команды в каталоге не даёт права её выполнить.
         with self.assertRaises(UserError):
             await self.find('бот отчёты').callback(request)
+
+    async def test_payout_info_is_private_read_only_and_explains_both_roles(self):
+        request = self.interaction()
+        command = self.find('инфо премии')
+        self.assertIsNotNone(command)
+        before = self.store.db.total_changes
+
+        await command.callback(request)
+
+        request.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        payload = request.edit_original_response.call_args.kwargs
+        self.assertEqual(payload['allowed_mentions'].to_dict(), {'parse': []})
+        self.assertEqual(self.store.db.total_changes, before)
+        embed = payload['embed']
+        self.assertLessEqual(len(embed), 6000)
+        self.assertTrue(all(len(field.value) <= 1024 for field in embed.fields))
+        text = '\n'.join([embed.description, *(part for field in embed.fields for part in (field.name, field.value))])
+        for marker in ('/баллы премии', '/баллы ведомости создать', '×1,5', '/баллы ведомости опубликовать',
+                       'вручную', 'Уведомить о выплате', 'Подтвердить', '✅ Выплачено', 'Выплачена'):
+            self.assertIn(marker, text)
 
     async def test_reparented_callbacks_and_autocomplete_keep_their_binding(self):
         kind=self.store.set_type(str(GUILD),'99','Капт',10)

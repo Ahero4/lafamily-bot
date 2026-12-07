@@ -14,7 +14,7 @@ from lafamily.errors import UserError
 from lafamily.modules.admin_start import admin_setup_guide
 from lafamily.release import VERSION, LATEST_UPDATE
 from lafamily.async_database import database_call
-from lafamily.info import send_info, send_farm_info, send_admin_info, send_command_list
+from lafamily.info import send_info, send_farm_info, send_payout_info, send_admin_info, send_command_list
 from lafamily.command_groups import command_group
 from lafamily.modules.events.models import Draft, new_direct_report_request_id, parse_event_type_id
 from lafamily.modules.events.payout_calculation import MAX_RANK_THRESHOLD
@@ -400,7 +400,7 @@ def install_commands(tree: app_commands.CommandTree, service: EventService, guil
         await interaction.edit_original_response(**view.payload())
 
     # Discord требует подкоманды у группы: общая справка теперь /инфо общее.
-    info_group = app_commands.Group(name="инфо", description="Справка по командам семьи и фарму", guild_only=True)
+    info_group = app_commands.Group(name="инфо", description="Справка по командам семьи, фарму и премиям", guild_only=True)
     tree.add_command(info_group, guild=guild)
 
     @info_group.command(name="общее", description="Команды участников и организаторов: описание, параметры и права")
@@ -412,6 +412,11 @@ def install_commands(tree: app_commands.CommandTree, service: EventService, guil
     @app_commands.guild_only()
     async def farm_info_command(interaction: discord.Interaction):
         await send_farm_info(interaction, service.store)
+
+    @info_group.command(name="премии", description="Порядок расчёта, выдачи и подтверждения премий")
+    @app_commands.guild_only()
+    async def payout_info_command(interaction: discord.Interaction):
+        await send_payout_info(interaction)
 
     @info_group.command(name="админ", description="Настройки, управление МП, анонсы и отчёты для руководства и администраторов", extras={"access": "manager"})
     @app_commands.guild_only()

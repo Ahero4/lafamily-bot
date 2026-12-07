@@ -155,7 +155,7 @@ class InfoTests(unittest.IsolatedAsyncioTestCase):
     async def test_farm_help_is_private_and_explains_current_subscription_steps(self):
         self.store.configure_prices(str(GUILD),'123','777777777777777777')
         group=self.bot.tree.get_command('инфо',guild=discord.Object(id=GUILD))
-        self.assertEqual({c.name for c in group.commands},{'общее','фарм','админ'})
+        self.assertEqual({c.name for c in group.commands},{'общее','фарм','премии','админ'})
         interaction=self.interaction()
         await group.get_command('фарм').callback(interaction)
         payload=interaction.edit_original_response.call_args.kwargs

@@ -158,7 +158,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
                              ["канал", "роль", "эмодзи-получения", "id-сообщения"])
             self.assertTrue(all(item["required"] for item in role_setup["options"][:-1]))
             self.assertFalse(role_setup["options"][-1].get("required", False))
-            self.assertEqual({item["name"] for item in data["инфо"]["options"]}, {"общее", "фарм", "админ"})
+            self.assertEqual({item["name"] for item in data["инфо"]["options"]}, {"общее", "фарм", "премии", "админ"})
             self.assertEqual({item["name"] for item in data["старт"]["options"]}, {"участник", "админ"})
             event = data["мп"]["options"]
             self.assertEqual({item["name"] for item in event}, {"создать", "виды", "посмотреть", "редактировать", "отменить", "запись"})
