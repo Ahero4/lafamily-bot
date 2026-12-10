@@ -66,7 +66,7 @@ class PriceDmRetentionTests(unittest.IsolatedAsyncioTestCase):
             clock.now.return_value = local
             await self.post()
             clock.now.assert_called_once_with(MOSCOW)
-        self.assertIn('· **Скупщик** **№1** · максимум', self.messages[0].content)
+        self.assertIn(' | макс. цена: $60 ($72) | **Скупщик** **№1** · максимум', self.messages[0].content)
         self.assertIn('Отправлено: **00:05** 04.11.2026 МСК.', self.messages[0].content)
 
         self.assertEqual(await self.post(), 'already_done')
@@ -81,6 +81,24 @@ class PriceDmRetentionTests(unittest.IsolatedAsyncioTestCase):
         self.dm.fetch_message.assert_not_called()
         self.assertEqual(self.store.price_delivery_summary('1', 1)['sent'], 1)
         self.assertEqual(self.store.price_delivery_summary('1', 2)['sent'], 1)
+
+    async def test_alerts_distinguish_current_prices_from_reference_maxima(self):
+        modes = {'Рубин': 'near', 'Алмаз': 'max', 'Капуста': 'max', 'Медь': 'max'}
+        self.store.replace_price_subscriptions('1', '123', list(modes), modes)
+        prices = (HIGH.replace('- Рубин: $429 ($514)', '- Рубин: $690 ($828)')
+                  .replace('- Алмаз: $2903 ($3483)', '- Алмаз: $4000')
+                  .replace('- Алмаз: $3578 ($4293)', '- Алмаз: $3578')
+                  .replace('- Алмаз: $3091 ($3709)', '- Алмаз: $3091')
+                  .replace('- Капуста: $720', '- Капуста: $748')
+                  .replace('- Медь: $23 ($27)', '- Медь: $60 ($71)'))
+        await self.post(content=prices)
+        self.member.send.assert_awaited_once()
+        lines = self.messages[0].content.splitlines()
+        self.assertIn('🏆 **Рубин: $690 ($828)** | макс. цена: $700 ($840) | **Скупщик** **№1** · 95–100%', lines)
+        self.assertIn('🏆 **Алмаз: $4000** | макс. цена: $3997 ($4796) | **Скупщик** **№1** · максимум', lines)
+        self.assertIn('🏆 **Капуста: $748** | макс. цена: $748 | продукты · максимум', lines)
+        self.assertIn('🏆 **Медь: $60 (№1: $72, №2: $71)** | макс. цена: $60 ($72) | '
+                      '**Скупщик** **№1, №2** · максимум', lines)
 
     async def test_new_alert_includes_other_subscriptions_still_matching(self):
         modes = {'Керосин': 'near', 'Хорошее мясо': 'near', 'Бензин': 'near', 'Солярка': 'max'}

@@ -27,7 +27,7 @@ class NotificationBonusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dm.send.await_count,2)
         for call in dm.send.call_args_list:
             self.assertTrue(call.kwargs['content'].startswith('**Горщик**\n'))
-            self.assertIn('Медь: $60 ($72)',call.kwargs['content'])
+            self.assertIn('**Медь: $60 ($72)** | макс. цена: $60 ($72) — ',call.kwargs['content'])
             self.assertNotIn('+20%',call.kwargs['content'])
             self.assertIn('Скупщик: **№',call.kwargs['content'])
         message.id=101

@@ -240,6 +240,11 @@ class PriceQueueRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(lines)
                 for line in lines:
                     name = line.split('**', 2)[1].split(':', 1)[0]
+                    limit = LIMITS[name]
+                    expected_max = f"${limit['base']}"
+                    if limit['bonus'] is not None:
+                        expected_max += f" (${limit['bonus']})"
+                    self.assertIn(f' | макс. цена: {expected_max} | ', line)
                     shown.append((title, name))
         self.assertEqual(shown, [(f'**{title}**', name) for title, names in expected.items() for name in names])
 

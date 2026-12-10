@@ -10,7 +10,7 @@ from lafamily.delivery_failure import delivery_failure, unreachable_recipient
 from lafamily.diagnostics import log_error
 from lafamily.modules.events.time import MOSCOW
 from .parser import LIMITS, price_dm_revision
-from .notifications import bonus_price_text
+from .notifications import price_alert_prefix
 from .delivery_reports import send_admin_delivery_report
 
 
@@ -30,9 +30,10 @@ async def enqueue_notifications(store,message,report):
         if limit['base']*95<=best*100<=limit['base']*100:near[item]=True
     lines = {}
     for item, (price, places) in prices.items():
-        prefix = f'🏆 **{item}: ${price}{bonus_price_text(report, item, price)}** · {places} · '
+        buyer = places if places == 'продукты' else f'**Скупщик** **{places}**'
+        prefix = f'{price_alert_prefix(report, item, price)} | {buyer} · '
         lines[item] = {
-            mode: BUYER_NUMBERS.sub(r' · **Скупщик** **\1** · ', prefix + label)
+            mode: prefix + label
             for mode, label in (('near', '95–100%'), ('max', 'максимум'))
         }
     await database_call(

@@ -27,6 +27,14 @@ def bonus_price_text(report, item, price):
     return f" ({prices})"
 
 
+def price_alert_prefix(report, item, price):
+    limits = LIMITS[item]
+    maximum = f"${limits['base']}"
+    if limits['bonus'] is not None:
+        maximum += f" (${limits['bonus']})"
+    return f'🏆 **{item}: ${price}{bonus_price_text(report, item, price)}** | макс. цена: {maximum}'
+
+
 async def notify_maximum_prices(store, message, report):
     revision = price_dm_revision(report)
     if not await database_call(store, 'activate_price_dm_revision', str(message.guild.id), str(message.id), revision):
@@ -52,7 +60,7 @@ async def notify_maximum_prices(store, message, report):
     for item, mode in sorted(grouped, key=lambda key: ITEM_ORDER[key[0]]):
         users = grouped[item, mode]
         price, places = (near if mode == 'near' else maxima)[item]
-        bonus = bonus_price_text(report, item, price)
+        prefix = price_alert_prefix(report, item, price)
         reason = 'цена 95–100% от максимума!' if mode == 'near' else 'достигнут справочный максимум!'
         # Флаги уже сохранены: неоднозначную доставку не повторяем в этом цикле.
         # Ошибка одного получателя не должна останавливать рассылку остальным.
@@ -77,7 +85,7 @@ async def notify_maximum_prices(store, message, report):
                     if not await database_call(store, 'direct_price_alert_active', guild_id, alert):
                         continue
                     sent_at = datetime.now(MOSCOW).strftime('**%H:%M** %d.%m.%Y МСК')
-                    line = f'🏆 **{item}: ${price}{bonus}** — {reason} Скупщик: **{places}**.'
+                    line = f'{prefix} — {reason} Скупщик: **{places}**.'
                     content = (grouped_price_text({item: line}) + f'\nОтправлено: {sent_at}.\n'
                                f'https://discord.com/channels/{message.guild.id}/{message.channel.id}/{message.id}')
                     stage = 'Отправка ЛС'
