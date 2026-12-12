@@ -1,8 +1,11 @@
 """Согласованные копии SQLite и проверка архивов без распаковки произвольных путей."""
 import hashlib
 import json
+import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from lafamily.errors import UserError
@@ -18,18 +21,36 @@ ARCHIVE_KIND = 'lafamily-database-backup'
 
 
 def snapshot(connection, target):
-    target = Path(target)
+    """Для архива Discord действует дополнительный лимит размера."""
+    verified_snapshot(connection, Path(target), max_bytes=MAX_DATABASE_BYTES)
+
+
+def verified_snapshot(connection: sqlite3.Connection, target: Path, *, max_bytes: int | None = None):
+    """Проверяем отдельный файл без WAL, затем атомарно публикуем без перезаписи."""
     if target.exists():
         raise UserError('Файл копии уже существует.')
-    copy = sqlite3.connect(target)
-    try:
-        connection.backup(copy)
-        if copy.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-            raise UserError('Копия базы не прошла проверку целостности.')
-    finally:
-        copy.close()
-    if target.stat().st_size > MAX_DATABASE_BYTES:
-        raise UserError('База превышает лимит автоматического архива: 256 МБ.')
+    if not target.parent.is_dir():
+        raise sqlite3.OperationalError('Каталог резервной копии недоступен.')
+    with TemporaryDirectory(prefix='.backup-', dir=target.parent) as folder:
+        staged = Path(folder) / 'snapshot.sqlite'
+        staged.touch(mode=0o600, exist_ok=False)
+        with closing(sqlite3.connect(staged)) as copy:
+            connection.backup(copy)
+        if max_bytes is not None and staged.stat().st_size > max_bytes:
+            raise UserError('База превышает лимит автоматического архива: 256 МБ.')
+        uri = staged.resolve().as_uri() + '?mode=ro&immutable=1'
+        with closing(sqlite3.connect(uri, uri=True)) as check:
+            if check.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                raise UserError('Копия базы не прошла проверку целостности.')
+            if not check.execute("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").fetchone():
+                raise UserError('В копии базы нет таблиц.')
+            if check.execute('PRAGMA foreign_key_check').fetchone():
+                raise UserError('В копии базы повреждены связи между таблицами.')
+        # На Windows rename запрещает перезапись. На POSIX такую гарантию даёт link.
+        if os.name == 'nt':
+            staged.rename(target)
+        else:
+            os.link(staged, target)
 
 
 def database_summary(database):

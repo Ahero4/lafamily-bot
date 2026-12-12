@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -140,6 +141,56 @@ class FileTests(unittest.TestCase):
                     self.assertEqual(reopened.settings(GUILD)["manager_role_id"], OTHER)
                 finally:
                     reopened.close()
+
+    def test_backup_rejects_bad_source_and_keeps_known_good_copy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / "live.sqlite"
+            backups = directory / "backups"
+            store = Store(path)
+            store.close()
+            good = create_backup(path, backups)
+            saved = good.read_bytes()
+            if os.name == "posix":
+                self.assertEqual(good.stat().st_mode & 0o077, 0)
+                self.assertEqual(backups.stat().st_mode & 0o077, 0)
+
+            # Неверная ссылка возможна даже при успешном integrity_check.
+            connection = sqlite3.connect(path)
+            try:
+                connection.execute("PRAGMA foreign_keys=OFF")
+                connection.execute("INSERT INTO report_members VALUES (999, ?)", (MEMBER,))
+                connection.commit()
+            finally:
+                connection.close()
+            for case in ("broken foreign key", "empty", "corrupt"):
+                with self.subTest(case=case):
+                    if case == "empty":
+                        path.write_bytes(b"")
+                    elif case == "corrupt":
+                        path.write_bytes(b"not a database")
+                    with self.assertRaises((UserError, sqlite3.DatabaseError)):
+                        create_backup(path, backups)
+                    self.assertEqual(list(backups.iterdir()), [good])
+                    self.assertEqual(good.read_bytes(), saved)
+
+    def test_backup_never_overwrites_same_timestamp(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("backup.datetime") as clock:
+            clock.now.return_value = NOW
+            directory = Path(temporary)
+            path = directory / "live.sqlite"
+            backups = directory / "backups"
+            store = Store(path)
+            try:
+                good = create_backup(path, backups)
+                saved = good.read_bytes()
+                store.set_type(GUILD, ACTOR, "МП", 7)
+                with self.assertRaises((FileExistsError, UserError)):
+                    create_backup(path, backups)
+                self.assertEqual(list(backups.iterdir()), [good])
+                self.assertEqual(good.read_bytes(), saved)
+            finally:
+                store.close()
 
     def test_backup_does_not_create_missing_source(self):
         with tempfile.TemporaryDirectory() as temporary:

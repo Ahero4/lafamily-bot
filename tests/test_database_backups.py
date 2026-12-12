@@ -385,6 +385,14 @@ class ArchiveValidationTests(unittest.TestCase):
         with self.assertRaises(UserError):
             inspect_archive(self.archive,self.root/'restored.sqlite',G,B,VERSION)
 
+    def test_failed_snapshot_is_not_published(self):
+        store = Store(self.root / "live.sqlite")
+        self.addCleanup(store.close)
+        target = self.root / "new.sqlite"
+        with patch("lafamily.database_archives.MAX_DATABASE_BYTES", 1), self.assertRaises(UserError):
+            snapshot(store.db, target)
+        self.assertFalse(target.exists())
+
     def test_checksum_and_wrong_server_bot_version_are_rejected(self):
         for field,value in [('guild_id','other'),('bot_id','other'),('version','999.0.0'),('sha256','0'*64)]:
             with self.subTest(field=field):
