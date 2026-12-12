@@ -28,6 +28,8 @@
 
 ## Выполненные
 
+- [x] **COV-100 · READY · Проверки поведения бота 0.7.2.** На временной SQLite с имитацией Discord прошли 672 теста. Проверены результаты и отказы, включая права, повтор действий, восстановление и выплаты. По действующей метрике вызваны все 1 045 функций. Покрытие портала остаётся в [его трекере](https://github.com/banhanman/la-family/blob/main/TASK-TRACKER.md).
+
 - [x] **STRUCT-QA · VERIFIED · 12 декабря 2026.** [Бот 0.7.1](https://github.com/Ahero4/lafamily-bot/releases/tag/v0.7.1) и [портал 2.30.1](https://github.com/banhanman/la-family/releases/tag/v2.30.1) выложены. Обмен и хранение выделены в [отдельные пакеты](ARCHITECTURE.md). На Windows и CasaOS прошли 623 теста бота и весь [совместный прогон](https://github.com/banhanman/la-family/blob/main/docs/TESTING.md). Вызваны 945 из 1 045 функций, для остальных сохранён [отчёт с местами в коде](docs/TESTING.md). Проверены копия SQLite, подключение к Discord и новые отметки обоих каналов обмена. Права и расчёты проверены на временных данных.
 
 - [x] **FAMILY-CONTROL · VERIFIED · 12 декабря 2026.** [Бот v0.7.0](https://github.com/Ahero4/lafamily-bot/commit/6bbdefd5360abb53ea74f4e7ec85522481360a9a) и [портал v2.30.0](https://github.com/banhanman/la-family/commit/f13d60e002f70513069fbd3e918fe255af326ea8) выкачены через CasaOS. Сверены сохранённая копия SQLite, коммит, образ и готовность бота, подтверждён обмен самозаписи и управления. [Решение владельца и приёмка](https://github.com/banhanman/la-family/blob/main/TASK-TRACKER.md#выполненные). Пройдены 614 тестов, на временных базах проверены повтор, отзыв роли и отмена. Живых тестовых действий от имени игроков не выполняли.
