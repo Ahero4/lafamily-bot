@@ -5,9 +5,9 @@ import logging
 
 from lafamily.bot import FamilyBot
 from lafamily.config import load_config
-from lafamily.async_database import DatabaseWorker
+from lafamily.storage.async_database import DatabaseWorker
 from lafamily.errors import UserError
-from lafamily.database_archives import apply_restore, FatalRestoreError
+from lafamily.storage.database_archives import apply_restore, FatalRestoreError
 from lafamily.diagnostics import log_error
 
 

@@ -9,7 +9,7 @@ import discord
 
 from lafamily.bot import FamilyBot
 from lafamily.config import Config
-from lafamily.database import Store
+from lafamily.storage.database import Store
 from lafamily.errors import UserError
 from lafamily.modules.events.models import Draft
 from lafamily.modules.events.service import EventService

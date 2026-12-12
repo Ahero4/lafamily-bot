@@ -9,7 +9,7 @@ from discord import app_commands
 
 from lafamily.bot import FamilyBot
 from lafamily.config import Config
-from lafamily.database import Store
+from lafamily.storage.database import Store
 from lafamily.errors import UserError
 from lafamily.info import (HelpPages, available, build_info, build_info_pages, build_admin_info_pages,
                            build_farm_info, registered_help_commands)

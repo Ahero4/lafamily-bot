@@ -2,8 +2,8 @@
 
 import discord
 
-from lafamily.async_database import database_call
-from lafamily.database import Store
+from lafamily.storage.async_database import database_call
+from lafamily.storage.database import Store
 from lafamily.errors import UserError
 from lafamily.access_roles import role_ids
 

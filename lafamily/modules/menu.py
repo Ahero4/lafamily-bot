@@ -6,7 +6,7 @@ import discord
 from aiohttp import ClientError
 from discord import app_commands
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.errors import UserError
 from lafamily.modules.events.time import display_date, week_range
 from lafamily.modules.family_guide import FamilyGuide, guide_embed

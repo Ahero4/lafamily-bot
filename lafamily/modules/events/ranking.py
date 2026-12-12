@@ -4,7 +4,7 @@ import asyncio
 
 import discord
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.errors import UserError
 from lafamily.modules.events.time import display_date
 from lafamily.responses import send_error

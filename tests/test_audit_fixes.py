@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
-from lafamily.async_database import DatabaseWorker
-from lafamily.database import Store
+from lafamily.storage.async_database import DatabaseWorker
+from lafamily.storage.database import Store
 from lafamily.errors import UserError
 from lafamily.modules.barn import register_barn_commands
 from lafamily.modules.events.models import Draft

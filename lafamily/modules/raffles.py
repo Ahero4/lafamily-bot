@@ -5,7 +5,7 @@ import discord
 from discord import app_commands
 
 from lafamily.errors import UserError
-from lafamily.portal_endpoint import PortalEndpoint
+from lafamily.portal.portal_endpoint import PortalEndpoint
 from lafamily.responses import send_error
 
 

@@ -8,7 +8,7 @@ import discord
 
 from lafamily.bot import FamilyBot
 from lafamily.config import Config
-from lafamily.database import Store
+from lafamily.storage.database import Store
 from lafamily.help_topics import HELP_TOPICS, help_topic_for, validate_help_topics
 from lafamily.info import ACCESS_LABELS, command_usage, registered_help_commands
 from lafamily.info_guides import COMMAND_GUIDES

@@ -8,7 +8,7 @@ import aiohttp
 import discord
 from discord import app_commands
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.command_groups import command_group
 from lafamily.errors import UserError
 from lafamily.permissions import require_access_async

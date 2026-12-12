@@ -12,8 +12,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 
-from lafamily.async_database import DatabaseWorker
-from lafamily.database import Store
+from lafamily.storage.async_database import DatabaseWorker
+from lafamily.storage.database import Store
 from lafamily.diagnostics import error_trace, log_error
 from lafamily.errors import UserError
 from lafamily.modules.events.commands import EventCommands

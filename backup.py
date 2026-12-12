@@ -8,7 +8,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from lafamily.config import ROOT, database_path
-from lafamily.database_archives import verified_snapshot
+from lafamily.storage.database_archives import verified_snapshot
 from lafamily.errors import UserError
 
 

@@ -5,7 +5,7 @@ from functools import partial
 
 import discord
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.errors import UserError
 from lafamily.modules.events.ui import report_embed
 from lafamily.modules.menu_cards import menu_card

@@ -10,7 +10,7 @@ import re
 import discord
 
 from lafamily.errors import UserError
-from lafamily.portal_endpoint import PortalEndpoint
+from lafamily.portal.portal_endpoint import PortalEndpoint
 
 
 logger = logging.getLogger(__name__)

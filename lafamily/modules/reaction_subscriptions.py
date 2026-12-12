@@ -7,7 +7,7 @@ import discord
 from aiohttp import ClientError
 from discord import app_commands
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.errors import UserError
 from lafamily.permissions import check_access
 

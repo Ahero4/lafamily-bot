@@ -7,7 +7,7 @@ from dataclasses import asdict
 
 import discord
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.diagnostics import log_error
 from lafamily.errors import UncertainResult, UserError
 from .parser import extract_prices, price_dm_revision

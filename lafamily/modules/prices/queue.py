@@ -5,7 +5,7 @@ from datetime import datetime
 from types import SimpleNamespace
 import discord
 from discord.ext import tasks
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.delivery_failure import delivery_failure, unreachable_recipient
 from lafamily.diagnostics import log_error
 from lafamily.modules.events.time import MOSCOW

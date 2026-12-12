@@ -1,13 +1,19 @@
 """Локальная проверка выпуска в отдельном каталоге. Бот и его настройки не запускаются."""
+import argparse
+import ast
 import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
 import tomllib
 import unittest
+from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -38,9 +44,7 @@ def snapshot(destination=None):
     return digest.hexdigest()
 
 
-def check_version(root):
-    metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    version = metadata.get("project", {}).get("version")
+def check_version(root, version):
     notes = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     versions = re.findall(r"^## (\d+\.\d+\.\d+)$", notes, re.MULTILINE)
     if not versions or versions[0] != version or versions.count(version) != 1:
@@ -70,13 +74,65 @@ def guard(event, args):
         raise PermissionError("Внешние подключения при проверке запрещены")
 
 
+class ReportResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.records = []
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.started = perf_counter()
+        self.status = "fail"
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.status = "pass"
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.status = "skip"
+
+    def stopTest(self, test):
+        self.records.append({
+            # Переопределённый id() может содержать значения параметров теста.
+            "name": unittest.TestCase.id(test), "status": self.status,
+            "durationMs": round((perf_counter() - self.started) * 1000, 3),
+        })
+        super().stopTest(test)
+
+
+def declared_tests(top):
+    """Сверяем исходники с фактическим запуском, даже если discover пропустил пакет."""
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        module = ".".join(path.relative_to(top).with_suffix("").parts)
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for node in cls.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                    yield f"{module}.{cls.name}.{node.name}"
+
+
 def run_tests():
+    from tools.function_coverage import FunctionCoverage
+
     sys.addaudithook(guard)
-    tests = unittest.defaultTestLoader.discover("tests")
-    if not tests.countTestCases():
-        raise SystemExit("Тесты не найдены")
-    result = unittest.TextTestRunner(verbosity=0, buffer=True).run(tests)
-    return 0 if result.wasSuccessful() else 1
+    with FunctionCoverage(ROOT) as coverage:
+        top = ROOT if (ROOT / "tests" / "__init__.py").exists() else ROOT / "tests"
+        expected = Counter(declared_tests(top))
+        tests = unittest.defaultTestLoader.discover("tests", top_level_dir=str(top))
+        result = unittest.TextTestRunner(verbosity=0, buffer=True, resultclass=ReportResult).run(tests)
+    actual = Counter(row["name"] for row in result.records)
+    if not actual:
+        print("Тесты не найдены", file=sys.stderr)
+    for name in sorted((expected - actual) | (actual - expected)):
+        print(f"Расхождение набора тестов: {name}", file=sys.stderr)
+    passed = (result.wasSuccessful() and not result.skipped and actual == expected and result.testsRun > 0
+              and all(row["status"] == "pass" for row in result.records))
+    report = {"tests": result.records, "coverage": coverage.report()}
+    (ROOT / "results.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    return 0 if passed else 1
 
 
 def git_head():
@@ -85,7 +141,7 @@ def git_head():
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
-def main():
+def verify(report):
     if sys.version_info < (3, 12):
         raise SystemExit("Нужен Python 3.12 или новее")
     head = git_head()
@@ -93,16 +149,44 @@ def main():
         root = Path(directory).resolve()
         digest = snapshot(root)
         print(f"LaFamily Bot | HEAD={head} | SHA-256={digest}", flush=True)
-        check_version(root)
+        metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        version = metadata.get("project", {}).get("version")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            raise ValueError("В pyproject.toml ожидается номер версии X.Y.Z")
+        report["version"] = version
+        check_version(root, version)
         env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR") if key in os.environ}
         env.update(TEMP=str(root), TMP=str(root), TMPDIR=str(root),
                    DATABASE_PATH=str(root / "test.sqlite"), PYTHON_DOTENV_DISABLED="1")
         python = [sys.executable, "-I", "-B", "-X", "utf8"]
         subprocess.run([*python, "tools/check_syntax.py"], cwd=root, env=env, check=True)
         runner = "import sys; sys.path.insert(0, '.'); from tools.verify import run_tests; sys.exit(run_tests())"
-        subprocess.run([*python, "-c", runner], cwd=root, env=env, check=True)
+        process = subprocess.run([*python, "-c", runner], cwd=root, env=env)
+        results = root / "results.json"
+        if results.is_file() or process.returncode == 0:
+            report.update(json.loads(results.read_text(encoding="utf-8")))
+        process.check_returncode()
         if head != git_head() or digest != snapshot():
             raise SystemExit("Исходники изменились во время проверки. Повторите запуск.")
+    report["status"] = "pass"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", type=Path, help="Создать новый JSON с результатами и покрытием функций")
+    args = parser.parse_args()
+    report = {"status": "fail", "version": None, "tests": [],
+              "coverage": {"total": 0, "covered": 0, "uncovered": []}}
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+    # Резервируем имя до прогона без перезаписи файлов и без перехода по ссылке.
+    with args.report.open("x", encoding="utf-8") if args.report else nullcontext() as output:
+        try:
+            verify(report)
+        finally:
+            if output:
+                json.dump(report, output, ensure_ascii=False, indent=2)
+                output.write("\n")
     print("LaFamily Bot | PASS")
 
 

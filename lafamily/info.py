@@ -6,7 +6,7 @@ import discord
 from discord import app_commands
 
 from lafamily.access_roles import role_ids
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.errors import UserError
 from lafamily.help_topics import HELP_TOPICS, help_topic_for
 from lafamily.info_guides import COMMAND_GUIDES

@@ -14,7 +14,7 @@ from discord.utils import escape_markdown, escape_mentions
 
 from lafamily.errors import UserError
 from lafamily.diagnostics import log_error
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.modules.events.models import DIRECT_REPORT_REQUEST_PREFIX, Draft
 from lafamily.modules.events.time import display_date
 from lafamily.permissions import require_access_async

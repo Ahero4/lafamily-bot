@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.confirmations import ConfirmAction
 from lafamily.diagnostics import log_error
 from lafamily.errors import UserError

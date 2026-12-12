@@ -9,7 +9,7 @@ from weakref import WeakValueDictionary
 import discord
 from aiohttp import ClientError
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.confirmations import ConfirmAction
 from lafamily.errors import UserError
 from lafamily.modules.events.payout_calculation import ranked_payout_preview

@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 import discord
-from lafamily.database import Store
+from lafamily.storage.database import Store
 from lafamily.errors import UserError
 from lafamily.permissions import require_access
 from lafamily.settings_ui import SettingsView

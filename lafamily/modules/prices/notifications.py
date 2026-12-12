@@ -3,7 +3,7 @@ from datetime import datetime
 
 import discord
 
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.delivery_failure import delivery_failure, unreachable_recipient
 from lafamily.diagnostics import log_error
 from lafamily.modules.events.time import MOSCOW

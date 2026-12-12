@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 
 from lafamily.config import Config
-from lafamily.portal_sync import PortalSync
+from lafamily.portal.portal_sync import PortalSync
 from lafamily.modules.raffle_announcements import RaffleAnnouncements
 from lafamily.modules.raffles import RaffleButton, RafflePortal, register_raffles
 from lafamily.modules.join_verification import JoinConfirmButton, JoinVerification
@@ -22,7 +22,7 @@ from lafamily.modules.bulk_reactions import register_bulk_reactions
 from lafamily.modules.reaction_subscriptions import react_to_new_message
 from lafamily.modules.reaction_roles import ReactionRoles, register_reaction_roles
 from lafamily.errors import UserError
-from lafamily.database import Store
+from lafamily.storage.database import Store
 from lafamily.modules.events.commands import install_commands
 from lafamily.modules.events.service import EventService
 from lafamily.modules.events.ui import DraftDecision, answer_stale_draft_control

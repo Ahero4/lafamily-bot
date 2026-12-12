@@ -7,8 +7,8 @@ import time
 import aiohttp
 import discord
 
-from lafamily.database import Store
-from lafamily.async_database import database_call
+from lafamily.storage.database import Store
+from lafamily.storage.async_database import database_call
 from lafamily.errors import UserError
 from lafamily.diagnostics import log_error
 from lafamily.modules.events.models import Draft

@@ -3,7 +3,7 @@ import asyncio
 import time
 import discord
 from lafamily.access_roles import role_ids
-from lafamily.async_database import database_call
+from lafamily.storage.async_database import database_call
 from lafamily.diagnostics import log_error
 from lafamily.errors import UserError
 from lafamily.permissions import require_access_async
