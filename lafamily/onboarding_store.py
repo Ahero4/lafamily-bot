@@ -27,6 +27,17 @@ class OnboardingStore:
             self.db.execute('INSERT OR REPLACE INTO onboarding_settings VALUES (?, ?, ?, ?)',
                             (guild_id, entry_id, review_id, role_id))
 
+    def onboarding_reviews(self, guild_id, channels):
+        # У старых записей без канала и у pending нет проверяемой привязки к карточке.
+        if not channels:
+            return []
+        marks = ','.join('?' for _ in channels)
+        return [dict(row) for row in self.db.execute(f"""
+            SELECT * FROM onboarding_requests
+            WHERE guild_id=? AND review_channel_id IN ({marks}) AND message_id NOT LIKE 'pending:%'
+            ORDER BY (approved=0) DESC, (notification_state IN ('pending','failed')) DESC, rowid DESC
+            LIMIT 100""", (guild_id, *channels))]
+
     def onboarding_request(self, message_id):
         row = self.db.execute('SELECT * FROM onboarding_requests WHERE message_id=?', (message_id,)).fetchone()
         return dict(row) if row else None

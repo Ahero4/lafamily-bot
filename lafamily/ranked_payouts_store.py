@@ -347,8 +347,10 @@ class RankedPayoutStore:
         ).fetchone()
         return row["channel_id"] if row else None
 
-    def set_payout_notice_channel(self, guild_id, actor_id, channel_id):
+    def set_payout_notice_channel(self, guild_id, actor_id, channel_id, *, expected=...):
         with self.transaction():
+            if expected is not ... and self.payout_notice_channel(guild_id) != expected:
+                raise UserError('Канал уведомлений изменился. Обновите раздел.')
             self.ensure_channel_separation(guild_id, channel_id)
             self.db.execute("""
                 INSERT INTO payout_notice_channels (guild_id, channel_id) VALUES (?, ?)

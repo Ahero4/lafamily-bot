@@ -9,7 +9,7 @@ import discord
 
 from lafamily.async_database import database_call
 from lafamily.diagnostics import log_error
-from lafamily.errors import UserError
+from lafamily.errors import UncertainResult, UserError
 from .parser import extract_prices, price_dm_revision
 from .notifications import notify_maximum_prices
 from .queue import PriceQueue,enqueue_notifications
@@ -47,7 +47,7 @@ class PriceService:
         if not permissions or not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
             raise UserError('Боту нужны права просмотра канала цен, отправки сообщений и вставки ссылок.')
 
-    async def process(self, message, *, notify=True):
+    async def process(self, message, *, notify=True, before_effect=None):
         if not message.guild or message.guild.id != self.guild_id:
             return 'ignored'
         if self.client.user and message.author.id == self.client.user.id:
@@ -57,6 +57,8 @@ class PriceService:
             settings = await database_call(self.store, 'price_settings', str(self.guild_id))
             if not settings or settings['channel_id'] != str(message.channel.id):
                 return 'ignored'
+            if before_effect is not None:
+                await before_effect()
             report = extract_prices(message)
             if report is None:
                 latest = await database_call(self.store, 'latest_price_publication', str(self.guild_id), str(message.channel.id))
@@ -73,7 +75,7 @@ class PriceService:
             existing = await database_call(self.store, 'price_publication', guild_id, source_id)
             if existing:
                 if existing['state'] != 'published':
-                    raise UserError('Предыдущая отправка этого сообщения не подтверждена. Исходник сохранён; '
+                    raise UncertainResult('Предыдущая отправка этого сообщения не подтверждена. Исходник сохранён; '
                                     'автоповтор отключён, чтобы не создавать дубли. Проверьте канал и журнал ошибок.')
                 if existing['fingerprint'] == fingerprint:
                     await self.record_price_update(message, report,
@@ -105,7 +107,7 @@ class PriceService:
                     raise UserError('Discord отклонил публикацию сравнения. Исправьте права или параметры и повторите /скупщик обработать. Исходник сохранён.') from error
                 await database_call(self.store, 'uncertain_price_publication', guild_id, source_id)
                 log_error('Не подтверждена публикация сравнения цен; исходник сохранён', error)
-                raise UserError('Отправка сравнения не подтверждена. Исходное сообщение сохранено; повтор не выполняется во избежание дублей.') from error
+                raise UncertainResult('Отправка сравнения не подтверждена. Исходное сообщение сохранено; повтор не выполняется во избежание дублей.') from error
             await database_call(self.store, 'save_price_publication', guild_id, source_id, str(result.id), fingerprint)
             await self.record_price_update(message, report, notify=notify)
             await self.cleanup_channel(message)

@@ -214,7 +214,7 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
                 "SELECT role_id FROM settings_roles WHERE guild_id=? AND kind=? ORDER BY role_id", (guild_id, kind))]
         return settings
 
-    def configure(self, guild_id: str, actor_id: str, channel_id: str, organizer_role_id: str | list[str], manager_role_id: str | list[str]):
+    def configure(self, guild_id: str, actor_id: str, channel_id: str, organizer_role_id: str | list[str], manager_role_id: str | list[str], *, expected=...):
         # Строки поддерживаются для прежних настроек; новая форма передаёт списки.
         organizers = list(dict.fromkeys([organizer_role_id] if isinstance(organizer_role_id, str) else organizer_role_id))
         managers = list(dict.fromkeys([manager_role_id] if isinstance(manager_role_id, str) else manager_role_id))
@@ -223,6 +223,8 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
         if guild_id in organizers or guild_id in managers:
             raise UserError("Нельзя назначить @everyone управляющей ролью.")
         with self.transaction():
+            if expected is not ... and self.settings(guild_id) != expected:
+                raise UserError('Настройки изменились. Обновите раздел.')
             self.ensure_channel_separation(guild_id, channel_id)
             self.db.execute("""INSERT INTO settings VALUES (?, ?, ?, ?)
                 ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id,
@@ -235,8 +237,15 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
                 "channel_id": channel_id, "organizer_role_ids": organizers, "manager_role_ids": managers,
             })
 
+    def _check_report_config(self, guild_id, expected_config):
+        # Панель портала подтверждает ставки, канал и управляющие роли одним снимком.
+        # Проверяем его под BEGIN IMMEDIATE после всех ожиданий Discord.
+        if expected_config is not None and (self.settings(guild_id) != expected_config['settings']
+                                            or self.types(guild_id) != expected_config['kinds']):
+            raise UserError('Настройки или ставки МП изменились. Обновите раздел.')
+
     def set_type(self, guild_id: str, actor_id: str, name: str, points: int | None = None,
-                 win_bonus: int | None = None, mvp_bonus: int | None = None):
+                 win_bonus: int | None = None, mvp_bonus: int | None = None, *, expected_config=None):
         name = name.strip()
         if not 1 <= len(name) <= 80:
             raise UserError("Название МП должно содержать от 1 до 80 символов.")
@@ -244,6 +253,7 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
             if value is not None:
                 self.validate_points(value)
         with self.transaction():
+            self._check_report_config(guild_id, expected_config)
             # Обновляем тот же вид; пропущенные ставки сохраняются, явный 0 отключает бонус.
             previous = self.db.execute("SELECT * FROM event_types WHERE guild_id=? AND name=?",
                                        (guild_id, name)).fetchone()
@@ -276,8 +286,9 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
         row = self.db.execute("SELECT * FROM event_types WHERE guild_id=? AND id=? AND active=1", (guild_id, type_id)).fetchone()
         return dict(row) if row else None
 
-    def disable_type(self, guild_id: str, actor_id: str, type_id: int):
+    def disable_type(self, guild_id: str, actor_id: str, type_id: int, *, expected_config=None):
         with self.transaction():
+            self._check_report_config(guild_id, expected_config)
             result = self.db.execute("UPDATE event_types SET active=0 WHERE guild_id=? AND id=? AND active=1", (guild_id, type_id))
             if not result.rowcount:
                 raise UserError("Активный вид МП не найден.")
@@ -334,7 +345,7 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
                               (guild_id, request_id)).fetchone()
         return row['id'] if row else None
 
-    def create_report(self, draft: Draft, *, require_open_draft: bool = False) -> dict:
+    def create_report(self, draft: Draft, *, require_open_draft: bool = False, expected_config=None) -> dict:
         with self.transaction():
             # Ключ черновика защищает от повторного начисления при повторном подтверждении.
             existing = self.report_number_by_request(draft.guild_id, draft.request_id)
@@ -346,6 +357,9 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
                 raise UserError("Черновик истёк, закрыт или заменён новым.")
             # Настройки могли измениться во время сетевой проверки состава.
             # Повторная проверка и запись выполняются в одной транзакции.
+            self._check_report_config(draft.guild_id, expected_config)
+            if expected_config is not None and (expected_config['settings'] or {}).get('channel_id') != draft.channel_id:
+                raise UserError('Канал отчётов изменился. Обновите раздел.')
             self.ensure_channel_separation(draft.guild_id, draft.channel_id)
             if draft.enforce_duplicates:
                 key, matches = self.duplicate_report_key(draft)
@@ -437,8 +451,10 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
         if all(report[field] == updated[field] for field in REPORT_EDIT_FIELDS):
             raise UserError("Укажите хотя бы одно изменение отчёта.")
 
-    def edit_report(self, guild_id: str, actor_id: str, report_id: int, expected: dict, proposed: dict) -> dict:
+    def edit_report(self, guild_id: str, actor_id: str, report_id: int, expected: dict, proposed: dict,
+                    *, expected_config=None) -> dict:
         with self.transaction():
+            self._check_report_config(guild_id, expected_config)
             report = self.report(guild_id, report_id)
             self.require_editable_report(report)
             before = {field: report[field] for field in REPORT_EDIT_FIELDS}
@@ -474,17 +490,19 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
     def attach_message(self, guild_id: str, report_id: int, message_id: str):
         self.db.execute("UPDATE reports SET message_id=? WHERE guild_id=? AND id=?", (message_id, guild_id, report_id))
 
-    def cancel_report(self, guild_id: str, actor_id: str, report_id: int, reason: str, *, expected: dict | None = None) -> dict:
+    def cancel_report(self, guild_id: str, actor_id: str, report_id: int, reason: str, *,
+                      expected: dict | None = None, expected_config=None) -> dict:
         if not reason.strip() or len(reason) > 300:
             raise UserError("Укажите причину отмены от 1 до 300 символов.")
         with self.transaction():
+            self._check_report_config(guild_id, expected_config)
             report = self.report(guild_id, report_id)
             if report["cancelled_at"]:
                 # Повтор команды восстанавливает публикацию, не меняя причину, очки и журнал.
                 return report
-            if expected is not None and any(
-                expected[field] != report[field] for field in ("members", "points", "mvp_id", "mvp_bonus", "occurred_at")
-            ):
+            fields = REPORT_EDIT_FIELDS if expected_config is not None else (
+                "members", "points", "mvp_id", "mvp_bonus", "occurred_at")
+            if expected is not None and any(expected[field] != report[field] for field in fields):
                 raise UserError("Состав, дата или начисления отчёта изменились. Откройте /мп отменить заново.")
             self.db.execute("UPDATE reports SET cancelled_at=?, cancel_reason=? WHERE id=?", (timestamp(), reason, report_id))
             self.audit(guild_id, actor_id, "report.cancelled", {"id": report_id, "reason": reason})
@@ -512,13 +530,31 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
             LIMIT ? OFFSET ?""", (*period, guild_id, limit, offset))
         return [dict(row) for row in rows]
 
-    def configure_barn(self, guild_id: str, actor_id: str, points: int):
+    def control_barn(self, guild_id: str):
+        settings = self.db.execute('SELECT points FROM barn_settings WHERE guild_id=?', (guild_id,)).fetchone()
+        history = self.db.execute("""
+            SELECT r.id, r.channel_id, r.points, r.cancelled_at, r.occurred_at, c.amount, m.user_id
+            FROM reports r JOIN barn_collections c ON c.report_id=r.id
+            JOIN report_members m ON m.report_id=r.id
+            WHERE r.guild_id=? ORDER BY r.id DESC LIMIT 25
+        """, (guild_id,))
+        return (settings['points'] if settings else None), [dict(item) for item in history]
+
+    def _check_barn_reward(self, guild_id, expected):
+        row = self.db.execute('SELECT points FROM barn_settings WHERE guild_id=?', (guild_id,)).fetchone()
+        points = row['points'] if row else None
+        if expected is not ... and points != expected:
+            raise UserError('Награда изменилась. Проверьте сумму в обновлённом разделе.')
+        return points
+
+    def configure_barn(self, guild_id: str, actor_id: str, points: int, *, expected=...):
         self.validate_points(points)
         with self.transaction():
+            self._check_barn_reward(guild_id, expected)
             self.db.execute("INSERT INTO barn_settings VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET points=excluded.points", (guild_id, points))
             self.audit(guild_id, actor_id, 'barn.settings.updated', {'points': points})
 
-    def create_barn_collection(self, guild_id: str, actor_id: str, member_id: str, channel_id: str, request_id: str, amount: int):
+    def create_barn_collection(self, guild_id: str, actor_id: str, member_id: str, channel_id: str, request_id: str, amount: int, *, expected=...):
         # Сумма, отчёт и начисление записываются атомарно; повтор события не удваивает баллы.
         if type(amount) is not int or not 1 <= amount <= 1_000_000_000:
             raise UserError('Сумма должна быть от 1 до 1 000 000 000.')
@@ -529,14 +565,14 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
             if existing:
                 return self.report(guild_id, existing['id'])
             self.ensure_channel_separation(guild_id, channel_id)
-            settings = self.db.execute('SELECT points FROM barn_settings WHERE guild_id=?', (guild_id,)).fetchone()
-            if not settings:
+            points = self._check_barn_reward(guild_id, expected)
+            if points is None:
                 raise UserError('Администратору нужно сначала выполнить /коровник настройки и задать баллы за сбор.')
             now = timestamp()
             result = self.db.execute("""INSERT INTO reports
                 (guild_id, request_id, organizer_id, type_name, points, occurred_at, note, created_at, channel_id)
                 VALUES (?, ?, ?, 'Коровник — сбор', ?, ?, ?, ?, ?)""",
-                (guild_id, request_id, actor_id, settings['points'], now, f'Собрано: ${amount:,}'.replace(',', ' '), now, channel_id))
+                (guild_id, request_id, actor_id, points, now, f'Собрано: ${amount:,}'.replace(',', ' '), now, channel_id))
             report_id = result.lastrowid
             self.db.execute('INSERT INTO report_members VALUES (?, ?)', (report_id, member_id))
             self.db.execute('INSERT INTO barn_collections VALUES (?, ?)', (report_id, amount))
@@ -547,8 +583,10 @@ class Store(PortalStore, PriceDeliveryStore, PriceDmStore, InsightsStore, Planni
         row = self.db.execute("SELECT * FROM price_settings WHERE guild_id=?", (guild_id,)).fetchone()
         return dict(row) if row else None
 
-    def configure_prices(self, guild_id: str, actor_id: str, channel_id: str):
+    def configure_prices(self, guild_id: str, actor_id: str, channel_id: str, *, expected=...):
         with self.transaction():
+            if expected is not ... and self.price_settings(guild_id) != expected:
+                raise UserError('Канал цен изменился. Обновите раздел.')
             self.ensure_channel_separation(guild_id, channel_id, 'prices')
             self.db.execute("""INSERT INTO price_settings VALUES (?, ?)
                 ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id""", (guild_id, channel_id))

@@ -279,9 +279,18 @@ async def open_ranked_payout(interaction, store, bank, week, *, rank6_min_mp=Non
         store, 'create_ranked_payout', guild_id, str(interaction.user.id), str(interaction.id),
         week_range(week), bank, channel_id, rank6_min_mp=rank6_min_mp, rank6_min_points=rank6_min_points,
     )
+    content = await post_ranked_draft(interaction, store, channel, sheet)
+    await interaction.edit_original_response(content=content, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def post_ranked_draft(interaction, store, channel, sheet):
+    """Публикация общего черновика после проверки доступа и создания ведомости."""
+    guild_id, channel_id = str(interaction.guild_id), str(channel.id)
     number = sheet['id']
     async with _lock(guild_id, number):
         sheet = await database_call(store, 'payout_sheet', guild_id, number)
+        if sheet['draft_channel_id'] != channel_id:
+            raise UserError('Канал не относится к этой ведомости.')
         message = None
         if not sheet['draft_message_id']:
             if sheet['state'] == 'cancelled':
@@ -299,19 +308,18 @@ async def open_ranked_payout(interaction, store, bank, week, *, rank6_min_mp=Non
         try:
             await _edit_public_card(interaction, sheet, 1, message=message)
         except _DISCORD_POST_ERRORS:
-            await interaction.edit_original_response(
-                content=f'[Ведомость #{number}]({link}) сохранена. Кнопки можно открыть в личном меню ведомости.',
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-    await interaction.edit_original_response(
-        content=f'[Ведомость #{number}]({link}) открыта в этом канале.',
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
+            return f'[Ведомость #{number}]({link}) сохранена. Кнопки можно открыть в личном меню ведомости.'
+    return f'[Ведомость #{number}]({link}) открыта в этом канале.'
 
 
 async def publish_ranked_payout(interaction, store, number):
     channel = await _defer_admin_post(interaction, store)
+    content = await post_ranked_sheet(interaction, store, channel, number)
+    await interaction.edit_original_response(content=content)
+
+
+async def post_ranked_sheet(interaction, store, channel, number):
+    """Публикация утверждённых страниц с прежними маркерами защиты от дублей."""
     guild_id = str(interaction.guild_id)
     first_message_id = None
     async with _lock(guild_id, number):
@@ -330,7 +338,7 @@ async def publish_ranked_payout(interaction, store, number):
             if first_message_id is None:
                 first_message_id = message_id
     link = f'https://discord.com/channels/{interaction.guild_id}/{channel.id}/{first_message_id}'
-    await interaction.edit_original_response(content=f'[Ведомость #{number}]({link}) опубликована.')
+    return f'[Ведомость #{number}]({link}) опубликована.'
 
 
 class PayoutPublicationUpdates:

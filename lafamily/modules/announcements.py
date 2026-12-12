@@ -142,6 +142,18 @@ class AnnouncementService:
             raise UserError('Картинка шаблона удалена. Загрузите её повторно через /анонс шаблон.')
         return attachment.url
 
+    async def publish_status(self, number, begins):
+        """Общий запуск разового анонса после записи расписания и освобождения lock."""
+        await self.tick(immediate_schedule=number)
+        attempt = await database_call(self.store, 'announcement_attempt', number, begins)
+        if attempt:
+            status = 'Анонс опубликован.' if attempt['state'] == 'sent' else 'Отправка не подтверждена. Проверьте канал и журнал.'
+        elif datetime.fromisoformat(begins) <= datetime.now(UTC) + timedelta(minutes=15):
+            status = 'Анонс сохранён, но отправить его не удалось. Проверьте канал, роль и права бота.'
+        else:
+            status = 'Анонс будет отправлен за 15 минут до начала.'
+        return status
+
     async def tick(self, now=None, *, immediate_schedule=None):
         supplied_now = now
         now = now or datetime.now(UTC)
@@ -379,7 +391,8 @@ class AnnouncementCommands(app_commands.Group):
         permissions = text_channel(channel, self.service.guild_id, history=True)
         if not permissions.attach_files:
             raise UserError('Боту нужно право прикреплять файлы в хранилище.')
-        await database_call(self.service.store, 'configure_announcement_storage', str(interaction.guild_id), str(channel.id))
+        async with self.service.lock:
+            await database_call(self.service.store, 'configure_announcement_storage', str(interaction.guild_id), str(channel.id))
         await interaction.edit_original_response(content='Хранилище картинок сохранено. Не удаляйте сообщения с картинками шаблонов.')
 
     @app_commands.command(name='шаблон', description='Создать или обновить шаблон анонса', extras={'access': 'admin'})
@@ -407,14 +420,7 @@ class AnnouncementCommands(app_commands.Group):
         begins = parse_start(start)
         async with self.service.lock:
             number = await database_call(self.service.store, 'create_announcement_schedule', str(interaction.guild_id), row['id'], 'once', begins, None, None)
-        await self.service.tick(immediate_schedule=number)
-        attempt = await database_call(self.service.store, 'announcement_attempt', number, begins)
-        if attempt:
-            status = 'Анонс опубликован.' if attempt['state'] == 'sent' else 'Отправка не подтверждена. Проверьте канал и журнал.'
-        elif datetime.fromisoformat(begins) <= datetime.now(UTC) + timedelta(minutes=15):
-            status = 'Анонс сохранён, но отправить его не удалось. Проверьте канал, роль и права бота.'
-        else:
-            status = 'Анонс будет отправлен за 15 минут до начала.'
+        status = await self.service.publish_status(number, begins)
         await interaction.edit_original_response(content=f'Расписание #{number}: {row["name"]}, начало {display_date(begins)} (Москва). {status}')
 
     @once.autocomplete('template')

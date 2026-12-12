@@ -12,6 +12,7 @@ import discord
 
 from lafamily.async_database import database_call
 from lafamily.errors import UserError
+from lafamily.portal_control import PortalControl
 from lafamily.portal_store import check_command_deadline
 from lafamily.modules.events.models import DIRECT_REPORT_REQUEST_PREFIX
 from lafamily.modules.planning import signup_count_embed
@@ -31,7 +32,7 @@ class PortalSync:
         self.url = os.getenv('FAMILY_BOT_SYNC_URL', '').strip()
         self.token = os.getenv('FAMILY_BOT_SYNC_TOKEN', '').strip()
         self.channels = set(filter(None, re.split(r'[,\s]+', os.getenv('FAMILY_BOT_SYNC_CHANNEL_IDS', '').strip())))
-        self.task = None
+        self.task = self.control_task = None
         self.next_reconcile = 0
         self.bootstrap_id = str(uuid4())
         self.command_task = self.card_task = None
@@ -39,21 +40,28 @@ class PortalSync:
         self.wake = asyncio.Event()
 
     def start(self):
-        if not self.url or self.task and not self.task.done():
+        if not self.url:
             return
         target = urlsplit(self.url)
         if (target.scheme != 'https' or not target.hostname or target.username or target.password
-                or target.query or target.fragment or not self.token or not self.channels
-                or not all(SNOWFLAKE.fullmatch(c) for c in self.channels)
+                or target.query or target.fragment or not self.token
                 or os.getenv('FAMILY_BOT_GUILD_ID') != self.guild):
-            logger.error('Проверьте HTTPS-адрес, токен, сервер и открытые каналы синхронизации портала.')
+            logger.error('Проверьте HTTPS-адрес, токен и сервер синхронизации портала.')
             return
         self.origin = f'{target.scheme}://{target.netloc}'
+        if not self.control_task or self.control_task.done():
+            control = PortalControl(self.client, self.origin, self.token)
+            self.control_task = asyncio.create_task(control.run())
+        if self.task and not self.task.done():
+            return
+        if not self.channels or not all(SNOWFLAKE.fullmatch(c) for c in self.channels):
+            logger.error('Проверьте открытые каналы синхронизации портала.')
+            return
         self.task = asyncio.create_task(self.run())
         self.card_task = asyncio.create_task(self.maintain_cards())
 
     async def close(self):
-        tasks = [t for t in (self.task, self.card_task, self.command_task) if t is not None]
+        tasks = [t for t in (self.task, self.card_task, self.command_task, self.control_task) if t is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

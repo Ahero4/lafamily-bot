@@ -28,6 +28,10 @@ class PortalStore:
             CREATE TABLE IF NOT EXISTS portal_results (
                 guild TEXT, id TEXT, data TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (guild,id));
+            CREATE TABLE IF NOT EXISTS portal_control_results (
+                guild TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, data TEXT,
+                actor TEXT, level TEXT, sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild,id));
+            CREATE INDEX IF NOT EXISTS portal_control_pending ON portal_control_results(guild,sent);
             CREATE TABLE IF NOT EXISTS portal_cards (
                 guild TEXT, event INTEGER, revision INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(guild,event));
             CREATE INDEX IF NOT EXISTS portal_pending ON portal_snapshots(guild,kind,sent,revision,key);
@@ -149,6 +153,55 @@ class PortalStore:
                                     (guild, kind, row[key], row['revision']))
             for row in batch['results']:
                 self.db.execute('UPDATE portal_results SET sent=1 WHERE guild=? AND id=?', (guild, row['id']))
+
+    def portal_control_reports(self, guild, channel):
+        # В разделе МП доступны только карточки выбранного канала. Сборы ведёт коровник.
+        rows = self.db.execute("""SELECT r.*, (SELECT group_concat(m.user_id) FROM report_members m
+                WHERE m.report_id=r.id) AS members
+            FROM reports r WHERE guild_id=? AND channel_id=? AND NOT EXISTS
+                (SELECT 1 FROM barn_collections b WHERE b.report_id=r.id)
+            ORDER BY r.id DESC LIMIT 20""", (guild, channel))
+        return [dict(r, members=sorted(r['members'].split(',')) if r['members'] else []) for r in rows]
+
+    def portal_control_claim(self, guild, key, digest, actor):
+        # Один последовательный обработчик. NULL до фиксации результата означает, что при
+        # аварийном завершении нельзя исключить уже выполненное действие в Discord или БД.
+        with self.transaction():
+            created = self.db.execute("""INSERT OR IGNORE INTO portal_control_results(guild,id,digest)
+                VALUES(?,?,?)""", (guild, key, digest))
+            if created.rowcount:
+                return True
+            # При подмене не публикуем исходный ответ и не затираем подлинную квитанцию.
+            self.db.execute("""UPDATE portal_control_results SET sent=CASE WHEN digest=? THEN 0 ELSE -1 END,
+                actor=CASE WHEN digest=? AND level IS NOT NULL THEN ? ELSE actor END
+                WHERE guild=? AND id=?""", (digest, digest, actor, guild, key))
+            return False
+
+    def portal_control_finish(self, guild, key, digest, data, actor=None, level=None):
+        self.db.execute("""UPDATE portal_control_results SET data=?,actor=?,level=?
+            WHERE guild=? AND id=? AND digest=? AND data IS NULL""",
+            (json.dumps(data, ensure_ascii=False), actor, level, guild, key, digest))
+
+    def portal_control_batch(self, guild):
+        rows = self.db.execute("""SELECT id,data,actor,level,sent FROM portal_control_results
+            WHERE guild=? AND sent<=0 ORDER BY rowid LIMIT 3""", (guild,))
+        results = []
+        for record in rows:
+            if record['sent'] == -1:
+                result = dict(id=record['id'], status='uncertain',
+                              message='Содержимое запроса изменилось. Проверьте результат в Discord.')
+            elif record['data'] is None:
+                result = dict(id=record['id'], status='uncertain',
+                              message='Выполнение прервалось. Проверьте результат в Discord.')
+            else:
+                result = json.loads(record['data'])
+            results.append((record['actor'], record['level'], result))
+        return results
+
+    def portal_control_ack(self, guild, keys):
+        with self.transaction():
+            self.db.executemany('UPDATE portal_control_results SET sent=1,actor=NULL WHERE guild=? AND id=?',
+                                [(guild, key) for key in keys])
 
     def portal_replay(self, guild, command_id):
         return bool(self.db.execute('UPDATE portal_results SET sent=0 WHERE guild=? AND id=?', (guild, command_id)).rowcount)
