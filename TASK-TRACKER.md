@@ -28,7 +28,7 @@
 
 ## Выполненные
 
-- [x] **COV-100 · READY · Проверки поведения бота 0.7.2.** На временной SQLite с имитацией Discord прошли 672 теста. Проверены результаты и отказы, включая права, повтор действий, восстановление и выплаты. По действующей метрике вызваны все 1 045 функций. Покрытие портала остаётся в [его трекере](https://github.com/banhanman/la-family/blob/main/TASK-TRACKER.md).
+- [x] **COV-100 · VERIFIED · Проверки поведения бота 0.7.2.** 12 декабря 2026 года [бот 0.7.2](https://github.com/Ahero4/lafamily-bot/releases/tag/v0.7.2) и [портал 2.30.2](https://github.com/banhanman/la-family/releases/tag/v2.30.2) выложены через CasaOS после всех 1 575 проверок. Сверены копия SQLite, подключение к Discord и свежие отметки обоих каналов обмена. На временной SQLite с имитацией Discord прошли 672 теста. Проверены результаты и отказы, включая права, повтор действий, восстановление и выплаты. По действующей метрике вызваны все 1 045 функций. Покрытие портала остаётся в [его трекере](https://github.com/banhanman/la-family/blob/main/TASK-TRACKER.md).
 
 - [x] **STRUCT-QA · VERIFIED · 12 декабря 2026.** [Бот 0.7.1](https://github.com/Ahero4/lafamily-bot/releases/tag/v0.7.1) и [портал 2.30.1](https://github.com/banhanman/la-family/releases/tag/v2.30.1) выложены. Обмен и хранение выделены в [отдельные пакеты](ARCHITECTURE.md). На Windows и CasaOS прошли 623 теста бота и весь [совместный прогон](https://github.com/banhanman/la-family/blob/main/docs/TESTING.md). Вызваны 945 из 1 045 функций, для остальных сохранён [отчёт с местами в коде](docs/TESTING.md). Проверены копия SQLite, подключение к Discord и новые отметки обоих каналов обмена. Права и расчёты проверены на временных данных.
 
